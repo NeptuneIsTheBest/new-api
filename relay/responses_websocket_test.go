@@ -736,6 +736,60 @@ func TestResponsesWSMessageSizeLimit(t *testing.T) {
 	assert.False(t, admitted.Load())
 }
 
+func TestResponsesWSQueuedCreateRetainsOnlyFrame(t *testing.T) {
+	queued := []byte(`{"type":"response.create","stream_id":"busy","event_id":"evt\u002dqueued","response_id":"unused\u002did","response":[]}`)
+	fresh := []byte(`{"type":"response.create","stream_id":"other","event_id":"evt\u002dfresh","response":false}`)
+	client, server, cleanup := newTestWebSocketPair(t)
+	defer cleanup()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	busy := &responsesWSStream{current: &responsesWSCallState{}}
+	s := &responsesWSSession{
+		ctx:            ctx,
+		cancel:         cancel,
+		client:         server,
+		request:        httptest.NewRequest(http.MethodGet, "/v1/responses", nil),
+		connected:      true,
+		active:         1,
+		streams:        map[string]*responsesWSStream{"busy": busy},
+		namedStreams:   1,
+		changed:        make(chan struct{}),
+		maxQueuedBytes: int64(len(queued) + len(fresh)),
+		runner: func(r *http.Request, _ string, run func(*gin.Context) *types.NewAPIError) *types.NewAPIError {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = r
+			return run(c)
+		},
+	}
+	envelope, streamID, err := parseResponsesWSEnvelope(queued)
+	require.NoError(t, err)
+	require.Nil(t, s.enqueue(streamID, queued, envelope))
+	require.Equal(t, []responsesWSPendingRequest{{body: queued}}, busy.queue)
+	assert.Same(t, &queued[0], &busy.queue[0].body[0])
+	assert.Equal(t, int64(len(queued)), s.queuedBytes)
+
+	// Dispatch the waiting frame and the fresh frame in the same scheduling pass.
+	busy.current = nil
+	s.active = 0
+	envelope, streamID, err = parseResponsesWSEnvelope(fresh)
+	require.NoError(t, err)
+	require.Nil(t, s.enqueue(streamID, fresh, envelope))
+	s.workers.Wait()
+	assert.Zero(t, s.queuedBytes)
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(time.Second)))
+	ids := make(map[string]string)
+	for range 2 {
+		_, body, err := client.ReadMessage()
+		require.NoError(t, err)
+		var reply responsesWSErrorEvent
+		require.NoError(t, common.Unmarshal(body, &reply))
+		assert.Equal(t, "error", reply.Type)
+		assert.Equal(t, http.StatusBadRequest, reply.Status)
+		ids[reply.StreamID] = reply.EventID
+	}
+	assert.Equal(t, map[string]string{"busy": "evt-queued", "other": "evt-fresh"}, ids)
+}
+
 func TestResponsesWSShutdownInterruptsBusyWriter(t *testing.T) {
 	client, server, cleanupClient := newTestWebSocketPair(t)
 	defer cleanupClient()

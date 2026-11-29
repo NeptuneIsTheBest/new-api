@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -297,12 +296,11 @@ func (s *responsesWSSession) submitSteer(body []byte) *types.NewAPIError {
 	create, apiErr := responsesWSContinuationRequest(base, pending.input(), false)
 	reservation := pending.reservation
 	first := reservation == nil
-	var requestID string
-	var message []byte
+	var request responsesWSPendingRequest
 	if apiErr == nil && first {
 		var err error
 		// The local reservation inherits the parent's request before channel filtering.
-		message, err = buildResponsesWSCreateEvent(create.Body, create.Generate, create.StreamID, true)
+		request.body, err = buildResponsesWSCreateEvent(create.Body, create.Generate, create.StreamID, true)
 		if err != nil {
 			apiErr = newResponsesWSInvalidRequestError(err)
 		}
@@ -315,13 +313,13 @@ func (s *responsesWSSession) submitSteer(body []byte) *types.NewAPIError {
 			controls: make(chan responsesWSControl, 1), done: make(chan struct{}), ready: make(chan *types.NewAPIError, 1),
 			updates: make(chan responsesWSSteerUpdate), abort: make(chan struct{})}
 		pending.reservation = reservation
-		requestID = fmt.Sprintf("%s-ws-%d", s.requestID, s.nextEventIndex)
+		request.index = s.nextEventIndex
 		s.nextEventIndex++
 	}
 	s.stateMu.Unlock()
 	if apiErr == nil {
 		if first {
-			s.workers.Go(func() { s.runRequest(reservation, message, requestID) })
+			s.workers.Go(func() { s.runRequest(reservation, request, nil) })
 			select {
 			case apiErr = <-reservation.ready:
 			case <-s.ctx.Done():
@@ -370,12 +368,21 @@ func (s *responsesWSSession) updateSteerReservation(state *responsesWSCallState,
 // upstream need not emit steer.pending first. Release the speculative slot so
 // the explicit create can reach upstream and consume the queued steering.
 func (s *responsesWSSession) resumeSteeringCreate(streamID string, body []byte) {
+	s.stateMu.Lock()
+	stream := s.streams[streamID]
+	if stream == nil || stream.steering == nil {
+		s.stateMu.Unlock()
+		return
+	}
+	pending := stream.steering
+	parentID := pending.parentID
+	s.stateMu.Unlock()
+
 	source := gjson.ParseBytes(body)
 	if wrapped := source.Get("response"); wrapped.IsObject() {
 		source = wrapped
 	}
-	parentID := source.Get("previous_response_id").String()
-	if parentID == "" {
+	if source.Get("previous_response_id").String() != parentID {
 		return
 	}
 	toolResult := false
@@ -391,14 +398,10 @@ func (s *responsesWSSession) resumeSteeringCreate(streamID string, body []byte) 
 	s.steerMu.Lock()
 	defer s.steerMu.Unlock()
 	s.stateMu.Lock()
-	stream := s.streams[streamID]
 	var stop *responsesWSCallState
-	if stream != nil && stream.steering != nil && stream.steering.parentID == parentID {
-		pending := stream.steering
-		if state := stream.current; state != nil && (state.upstreamDone || state == pending.reservation) {
-			pending.waitingForInput = true
-			stop = pending.reservation
-		}
+	if state := stream.current; stream.steering == pending && state != nil && (state.upstreamDone || state == pending.reservation) {
+		pending.waitingForInput = true
+		stop = pending.reservation
 	}
 	s.stateMu.Unlock()
 	if stop != nil {

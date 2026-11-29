@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -237,17 +238,33 @@ func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) {
 	_ = FlushWriter(c)
 }
 
+var responseDataLineBreaks = strings.NewReplacer(
+	"\r\n", "\ndata: ",
+	"\r", "\ndata: ",
+	"\n", "\ndata: ",
+)
+
 func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data string) error {
 	if requestContextDone(c) {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
-	event := common.CustomEvent{Data: "event: " + resp.Type + "\n"}
-	if err := event.Render(c.Writer); err != nil {
+	writer := c.Writer
+	common.CustomEvent{}.WriteContentType(writer)
+	eventType := strings.ReplaceAll(resp.Type, "\r", `\r`)
+	if _, err := writer.WriteString("event: " + eventType + "\ndata: "); err != nil {
 		return err
 	}
-	event.Data = "data: " + data
-	if err := event.Render(c.Writer); err != nil {
+	var err error
+	if strings.Contains(data, "\n") || strings.Contains(data, "\r") {
+		_, err = responseDataLineBreaks.WriteString(writer, data)
+	} else {
+		_, err = writer.WriteString(data)
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := writer.WriteString("\n\n"); err != nil {
 		return err
 	}
 	return FlushWriter(c)

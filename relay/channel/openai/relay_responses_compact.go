@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"errors"
 	"io"
 	"net/http"
 
@@ -20,11 +21,29 @@ func OaiResponsesCompactionHandler(c *gin.Context, resp *http.Response) (*dto.Us
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
 
-	var compactResp dto.OpenAIResponsesCompactionResponse
-	if err := common.Unmarshal(responseBody, &compactResp); err != nil {
+	// Output is forwarded from responseBody. Keep the DTO's name and metadata
+	// types so field validation still reports the same diagnostics.
+	type OpenAIResponsesCompactionResponse struct {
+		ID        string       `json:"id"`
+		Object    string       `json:"object"`
+		CreatedAt dto.IntValue `json:"created_at"`
+		Usage     *dto.Usage   `json:"usage"`
+		Error     any          `json:"error"`
+	}
+	var compactResp OpenAIResponsesCompactionResponse
+	var decodeTarget any = &compactResp
+	bodyType := common.GetJsonType(responseBody)
+	if bodyType != "object" {
+		// A top-level type mismatch names the public DTO, including its package.
+		decodeTarget = &dto.OpenAIResponsesCompactionResponse{}
+	}
+	if err := common.Unmarshal(responseBody, decodeTarget); err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
-	if oaiError := compactResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
+	if bodyType == "null" {
+		return nil, types.NewOpenAIError(errors.New("expected compaction response object, got null"), types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	}
+	if oaiError := dto.GetOpenAIError(compactResp.Error); oaiError != nil && oaiError.Type != "" {
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
 

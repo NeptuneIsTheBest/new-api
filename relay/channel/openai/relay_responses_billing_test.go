@@ -708,6 +708,69 @@ func TestOaiResponsesHandlersKeepCacheWriteTTLSplit(t *testing.T) {
 	}
 }
 
+func TestOaiResponsesCompactionHandlerForwardsBodyWithoutUsage(t *testing.T) {
+	const body = `{ "created_at":1.7865886E9, "output":[{"type":"compaction","encrypted_content":"a\u002fb"}] }`
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}
+
+	usage, apiErr := OaiResponsesCompactionHandler(c, resp)
+	require.Nil(t, apiErr)
+	assert.Equal(t, &dto.Usage{}, usage)
+	assert.Equal(t, body, w.Body.String())
+}
+
+func TestOaiResponsesCompactionHandlerValidatesBody(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"top-level null", ` null `},
+		{"top-level array", `[]`},
+		{"id", `{"id":7}`},
+		{"object", `{"object":false}`},
+		{"created_at", `{"created_at":"invalid"}`},
+		{"usage", `{"usage":{"input_tokens":"invalid"}}`},
+		{"malformed output", `{"output":[{"encrypted_content":}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.body))}
+			usage, apiErr := OaiResponsesCompactionHandler(c, resp)
+			require.NotNil(t, apiErr)
+			if strings.TrimSpace(tc.body) != "null" {
+				var full dto.OpenAIResponsesCompactionResponse
+				decodeErr := common.Unmarshal([]byte(tc.body), &full)
+				require.Error(t, decodeErr)
+				assert.EqualError(t, apiErr, decodeErr.Error())
+			}
+			assert.Equal(t, types.ErrorCodeBadResponseBody, apiErr.GetErrorCode())
+			assert.Equal(t, http.StatusInternalServerError, apiErr.StatusCode)
+			assert.Nil(t, usage)
+			assert.False(t, c.Writer.Written())
+		})
+	}
+}
+
+func TestOaiResponsesCompactionHandlerPreservesUpstreamError(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       types.OpenAIError
+	}{
+		{"object", `{"error":{"type":"invalid_request_error","code":"invalid_input","param":"input","message":"Invalid input"}}`,
+			types.OpenAIError{Type: "invalid_request_error", Code: "invalid_input", Param: "input", Message: "Invalid input"}},
+		{"string", `{"error":"Invalid input"}`, types.OpenAIError{Type: "error", Message: "Invalid input"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			resp := &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(tc.body))}
+			usage, apiErr := OaiResponsesCompactionHandler(c, resp)
+			require.NotNil(t, apiErr)
+			assert.Equal(t, tc.want, apiErr.ToOpenAIError())
+			assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+			assert.Nil(t, usage)
+			assert.False(t, c.Writer.Written())
+		})
+	}
+}
+
 func TestOaiResponsesHandlerRewritesSGLangCreatedAtToInt(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

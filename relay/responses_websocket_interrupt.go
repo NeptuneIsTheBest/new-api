@@ -43,11 +43,12 @@ func (s *responsesWSSession) submitInterrupt(body []byte, event responsesWSCreat
 		s.stateMu.Unlock()
 		return lane, types.NewErrorWithStatusCode(errors.New(i18n.Translate(s.lang, i18n.MsgResponsesWSInterruptLimit)), types.ErrorCodeInvalidRequest, http.StatusTooManyRequests, types.ErrOptionWithSkipRetry())
 	}
-	pending := &responsesWSInterrupt{response: response, eventID: event.EventID, size: size}
+	// The pending interrupt keeps its IDs after the borrowed frame is released.
+	pending := &responsesWSInterrupt{response: response, eventID: strings.Clone(event.EventID), size: size}
 	if s.interrupts == nil {
 		s.interrupts = make(map[string]*responsesWSInterrupt)
 	}
-	s.interrupts[event.ResponseID] = pending
+	s.interrupts[response.responseID] = pending
 	s.interruptBytes += size
 	s.stateMu.Unlock()
 	// A known response ID proves create already reached this connection. The

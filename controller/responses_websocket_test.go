@@ -850,6 +850,11 @@ func TestResponsesWarmupRetryUsesFinalCreateAndFrozenPrice(t *testing.T) {
 }
 
 func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
+	const terminalFrame = `{ "type":"response.completed", "response":{
+		"id":"resp_%d", "created_at":1.7865886E9, "status":"completed", "model":%q, "output":[],
+		"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}}}}],
+		"vendor_extension":{"keep":[1,true,null]}, "usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}
+	} }`
 	type upstreamRequest struct {
 		Authorization      string
 		Type               string `json:"type"`
@@ -876,7 +881,7 @@ func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
 					return
 				}
 			}
-			terminal := fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_%d","status":"completed","model":%q,"output":[],"usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`, index, event.Model)
+			terminal := fmt.Sprintf(terminalFrame, index, event.Model)
 			if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(terminal))) {
 				return
 			}
@@ -898,15 +903,7 @@ func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
 		require.NoError(t, client.SetReadDeadline(time.Now().Add(3*time.Second)))
 		_, data, err := client.ReadMessage()
 		require.NoError(t, err)
-		var terminal struct {
-			Type     string `json:"type"`
-			Response struct {
-				ID string `json:"id"`
-			} `json:"response"`
-		}
-		require.NoError(t, common.Unmarshal(data, &terminal))
-		require.Equal(t, "response.completed", terminal.Type, "unexpected response: %s", data)
-		assert.Equal(t, fmt.Sprintf("resp_%d", index+1), terminal.Response.ID)
+		require.Equal(t, fmt.Sprintf(terminalFrame, index+1, upstreamModels[index]), string(data))
 		observed := <-received
 		assert.Equal(t, "Bearer upstream-first", observed.Authorization)
 		assert.Equal(t, upstreamModels[index], observed.Model)
@@ -1225,6 +1222,7 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 			delta       bool
 			failed      bool
 			ignored     bool
+			decodeError bool
 		}{
 			{name: "failed-null-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":null,"error":{"code":"server_error","message":"sensitive upstream detail"}}}`, failed: true},
 			{name: "failed-missing-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed"}}`, failed: true},
@@ -1233,7 +1231,14 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 			{name: "error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":500,"error":{"type":"server_error","code":"server_error","message":"Internal server error"}}`, sseTerminal: `{"type":"error","code":"server_error","message":"Internal server error","param":null,"sequence_number":2}`, failed: true},
 			{name: "business-error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Input too long"}}`, sseTerminal: `{"type":"error","code":"context_length_exceeded","message":"Input too long","param":null,"sequence_number":2}`, failed: true, ignored: true},
 			{name: "completed-at-output-limit", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.incomplete","response":{"id":"first","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":1000,"output_tokens":1,"total_tokens":1001}}}`},
+			{name: "completed-terminal-output-only", expression: `tier("output", c * 2000)`, terminal: `{"type":"response.completed","response":{"id":"first","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}]}}`},
 			{name: "completed-zero-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.completed","response":{"id":"first","status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}`},
+			{
+				name:        "completed-invalid-created-at",
+				expression:  `tier("input", p * 2)`,
+				terminal:    `{"type":"response.completed","response":{"id":"first","status":"completed","usage":{"input_tokens":1000,"output_tokens":0,"total_tokens":1000},"created_at":"invalid"}}`,
+				decodeError: true,
+			},
 		} {
 			t.Run(transport+"/"+tc.name, func(t *testing.T) {
 				events := []string{created}
@@ -1283,7 +1288,7 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 					require.NoError(t, err)
 					require.NoError(t, response.Body.Close())
 					assert.Equal(t, http.StatusOK, response.StatusCode)
-					assert.Contains(t, string(body), terminal)
+					assert.Equal(t, !tc.decodeError, strings.Contains(string(body), terminal), "unexpected SSE body: %s", body)
 				} else {
 					require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","stream_id":"planner","model":"ws-billing","input":"hi","max_output_tokens":1}`)))
 					for _, expected := range events {
@@ -1293,6 +1298,11 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 					}
 				}
 				quotas := []int{1000}
+				expectedSuccesses := int64(1)
+				if tc.decodeError {
+					quotas[0] = 0
+					expectedSuccesses = 0
+				}
 				if tc.failed {
 					// The first terminal must complete settlement and middleware before
 					// admitting this immediately following request.
@@ -1313,10 +1323,16 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 				var other map[string]any
 				require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
 				stream := other["stream_status"].(map[string]any)
-				if tc.failed {
+				switch {
+				case tc.decodeError:
+					assert.Equal(t, "error", stream["status"])
+					assert.Equal(t, float64(1), stream["error_count"])
+					assert.NotContains(t, stream, "response_status")
+					assert.Zero(t, logs[0].PromptTokens)
+				case tc.failed:
 					assert.Equal(t, "error", stream["status"])
 					assert.Equal(t, "failed", stream["response_status"])
-				} else {
+				default:
 					assert.Equal(t, "ok", stream["status"])
 					if tc.name == "completed-at-output-limit" {
 						assert.Equal(t, "incomplete", stream["response_status"])
@@ -1331,7 +1347,7 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 				}
 				requests, successes := waitPerfCounters(t, expectedRequests)
 				assert.Equal(t, expectedRequests, requests)
-				assert.Equal(t, int64(1), successes)
+				assert.Equal(t, expectedSuccesses, successes)
 			})
 		}
 	}

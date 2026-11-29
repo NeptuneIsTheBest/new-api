@@ -83,11 +83,71 @@ type responsesWSErrorEvent struct {
 }
 
 type responsesWSMessage struct {
-	kind int
-	body []byte
-	err  error
+	kind        int
+	body        []byte
+	err         error
+	hasResponse bool // Set by the upstream router when response is an object.
 	// Control replies preserve lane ordering without becoming usage events.
 	control bool
+}
+
+type responsesWSUpstreamEvent struct {
+	dto.ResponsesStreamResponse
+	StreamID string `json:"stream_id"`
+}
+
+// A full response can echo large tool schemas. Decode the fields used for
+// routing and accounting and retain the full DTO's timestamp validation.
+// Plugins and the client receive the frame itself.
+type responsesWSResponseEvent struct {
+	Type        string               `json:"type"`
+	StreamID    string               `json:"stream_id"`
+	Code        string               `json:"code"`
+	Message     string               `json:"message"`
+	Delta       string               `json:"delta"`
+	Item        *dto.ResponsesOutput `json:"item"`
+	OutputIndex *int                 `json:"output_index"`
+	Response    *struct {
+		ID                string                 `json:"id"`
+		CreatedAt         dto.IntValue           `json:"created_at"`
+		Model             string                 `json:"model"`
+		Status            common.RawMessage      `json:"status"`
+		Error             any                    `json:"error"`
+		IncompleteDetails *dto.IncompleteDetails `json:"incomplete_details"`
+		Output            []dto.ResponsesOutput  `json:"output"`
+		Usage             *dto.Usage             `json:"usage"`
+		// The accumulator's DTO shares the allocation of these wire fields.
+		decoded dto.OpenAIResponsesResponse
+	} `json:"response"`
+}
+
+func (wire *responsesWSResponseEvent) upstreamEvent() *responsesWSUpstreamEvent {
+	var response *dto.OpenAIResponsesResponse
+	if fields := wire.Response; fields != nil {
+		response = &fields.decoded
+		*response = dto.OpenAIResponsesResponse{
+			ID:                fields.ID,
+			CreatedAt:         fields.CreatedAt,
+			Model:             fields.Model,
+			Status:            fields.Status,
+			Error:             fields.Error,
+			IncompleteDetails: fields.IncompleteDetails,
+			Output:            fields.Output,
+			Usage:             fields.Usage,
+		}
+	}
+	return &responsesWSUpstreamEvent{
+		StreamID: wire.StreamID,
+		ResponsesStreamResponse: dto.ResponsesStreamResponse{
+			Type:        wire.Type,
+			Response:    response,
+			Code:        wire.Code,
+			Message:     wire.Message,
+			Delta:       wire.Delta,
+			Item:        wire.Item,
+			OutputIndex: wire.OutputIndex,
+		},
+	}
 }
 
 // responsesWSControl is a client control event (response.cancel) whose
@@ -157,6 +217,8 @@ type responsesWSCallState struct {
 	reserveMultiplier   float64
 }
 
+// The queue retains only the frame charged to queuedBytes. Decoding escaped
+// envelope strings can allocate storage outside that frame.
 type responsesWSPendingRequest struct {
 	body  []byte
 	index int
@@ -304,7 +366,7 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
 			continue
 		}
 		s.resumeSteeringCreate(streamID, message)
-		if apiErr := s.enqueue(streamID, message); apiErr != nil {
+		if apiErr := s.enqueue(streamID, message, envelope); apiErr != nil {
 			s.sendError(envelope.EventID, streamID, apiErr)
 		}
 		if s.ctx.Err() != nil {
@@ -313,8 +375,8 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
 	}
 }
 
-func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []byte, requestID string) {
-	var envelope responsesWSCreateEvent
+func (s *responsesWSSession) runRequest(state *responsesWSCallState, pending responsesWSPendingRequest, envelope *responsesWSCreateEvent) {
+	var eventID string
 	streamID := state.streamID
 	var apiErr *types.NewAPIError
 	var upstreamURLs []string
@@ -331,7 +393,7 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 		}
 		outgoing := state.terminal
 		if apiErr != nil && (!state.automatic || state.started) {
-			if body, err := buildResponsesWSErrorPayload(envelope.EventID, streamID, apiErr, upstreamURLs...); err == nil {
+			if body, err := buildResponsesWSErrorPayload(eventID, streamID, apiErr, upstreamURLs...); err == nil {
 				// Restore only retry metadata after the normal error sanitization.
 				if len(state.rejectionHeaders) > 0 || len(state.rejectionErrorHeaders) > 0 {
 					var payload struct {
@@ -411,18 +473,30 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 			pending.reservation = nil
 		}
 		close(state.done)
-		s.scheduleLocked()
+		s.scheduleLocked(-1, nil)
 		s.stateMu.Unlock()
 	}()
 	if s.ctx.Err() != nil {
 		return
 	}
-	envelope, _, _ = parseResponsesWSEnvelope(message)
-	create, parseErr := normalizeResponsesWSCreateEvent(message, envelope, streamID)
+	if envelope == nil {
+		parsed, _, err := parseResponsesWSEnvelope(pending.body)
+		if err != nil {
+			eventID = parsed.EventID
+			apiErr = newResponsesWSInvalidRequestError(err)
+			return
+		}
+		envelope = &parsed
+	}
+	eventID = envelope.EventID
+	create, parseErr := normalizeResponsesWSCreateEvent(pending.body, *envelope, streamID)
+	// The deferred error reply only needs the owned ID from here on.
+	eventID = create.EventID
 	request := s.request.Clone(s.ctx)
-	request.Body = io.NopCloser(bytes.NewReader(message))
-	request.ContentLength = int64(len(message))
+	request.Body = io.NopCloser(bytes.NewReader(pending.body))
+	request.ContentLength = int64(len(pending.body))
 	request.Header.Set("Content-Type", "application/json")
+	requestID := fmt.Sprintf("%s-ws-%d", s.requestID, pending.index)
 	apiErr = s.runner(request, requestID, func(c *gin.Context) *types.NewAPIError {
 		if parseErr != nil {
 			return newResponsesWSInvalidRequestError(parseErr)
@@ -680,7 +754,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			s.stateMu.Lock()
 			s.connected = true
 			s.startTargetReader(target)
-			s.scheduleLocked()
+			s.scheduleLocked(-1, nil)
 			s.stateMu.Unlock()
 			apiErr = nil
 			break
@@ -824,11 +898,19 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			continue
 		}
 		info.SetFirstResponseTime()
-		var event struct {
-			dto.ResponsesStreamResponse
-			StreamID string `json:"stream_id"`
+		var event *responsesWSUpstreamEvent
+		var decodeErr error
+		if incoming.hasResponse {
+			var wire responsesWSResponseEvent
+			decodeErr = common.Unmarshal(incoming.body, &wire)
+			// Keep the terminal type even when a payload field fails to decode.
+			event = wire.upstreamEvent()
+		} else {
+			var direct responsesWSUpstreamEvent
+			decodeErr = common.Unmarshal(incoming.body, &direct)
+			event = &direct
 		}
-		if err := common.Unmarshal(incoming.body, &event); err != nil {
+		if decodeErr != nil {
 			info.StreamStatus.RecordError("invalid upstream websocket event")
 		} else {
 			if event.Type != "error" && event.StreamID != "" && event.StreamID != create.StreamID {
@@ -1136,7 +1218,7 @@ func buildResponsesWSCreatePayload(c *gin.Context, info *relaycommon.RelayInfo, 
 
 // enqueue applies connection-wide backpressure without creating a goroutine or
 // retaining an authenticated context for a waiting request.
-func (s *responsesWSSession) enqueue(streamID string, body []byte) *types.NewAPIError {
+func (s *responsesWSSession) enqueue(streamID string, body []byte, envelope responsesWSCreateEvent) *types.NewAPIError {
 	for {
 		s.stateMu.Lock()
 		if s.closing || s.ctx.Err() != nil {
@@ -1156,11 +1238,12 @@ func (s *responsesWSSession) enqueue(streamID string, body []byte) *types.NewAPI
 					s.namedStreams++
 				}
 			}
-			stream.queue = append(stream.queue, responsesWSPendingRequest{body: body, index: s.nextEventIndex})
+			pending := responsesWSPendingRequest{body: body, index: s.nextEventIndex}
+			stream.queue = append(stream.queue, pending)
 			s.nextEventIndex++
 			s.queued++
 			s.queuedBytes += int64(len(body))
-			s.scheduleLocked()
+			s.scheduleLocked(pending.index, &envelope)
 			s.stateMu.Unlock()
 			return nil
 		}
@@ -1176,7 +1259,8 @@ func (s *responsesWSSession) enqueue(streamID string, body []byte) *types.NewAPI
 
 // scheduleLocked starts the oldest runnable lane head. Only the first worker
 // may establish a connection; once it publishes the binding, all lanes can run.
-func (s *responsesWSSession) scheduleLocked() {
+// Only a request started by its own enqueue can reuse the read loop's envelope.
+func (s *responsesWSSession) scheduleLocked(incomingIndex int, incomingEnvelope *responsesWSCreateEvent) {
 	for !s.closing && s.ctx.Err() == nil && s.active < responsesWSMaxActive && (s.connected || s.active == 0) {
 		var next *responsesWSStream
 		var streamID string
@@ -1202,8 +1286,11 @@ func (s *responsesWSSession) scheduleLocked() {
 		}
 		next.current = state
 		s.active++
-		requestID := fmt.Sprintf("%s-ws-%d", s.requestID, pending.index)
-		s.workers.Go(func() { s.runRequest(state, pending.body, requestID) })
+		var envelope *responsesWSCreateEvent
+		if pending.index == incomingIndex {
+			envelope = incomingEnvelope
+		}
+		s.workers.Go(func() { s.runRequest(state, pending, envelope) })
 	}
 }
 
@@ -1286,16 +1373,17 @@ func (s *responsesWSSession) defaultCreateErrorOwnerLocked(upstreamErr *types.Op
 // routeTargetEvent assigns a frame before it can reach any usage accumulator.
 // It also marks terminal frames before delivery, so repeated frames or an EOF
 // cannot overtake the worker's settlement and client-facing terminal write.
-func (s *responsesWSSession) routeTargetEvent(body []byte) (owner *responsesWSCallState, drop, fatal bool) {
+func (s *responsesWSSession) routeTargetEvent(frame *responsesWSMessage) (owner *responsesWSCallState, drop, fatal bool) {
 	var event struct {
 		responsesWSErrorEvent
 		Response *struct {
 			ID string `json:"id"`
 		} `json:"response"`
 	}
-	if common.Unmarshal(body, &event) != nil {
+	if common.Unmarshal(frame.body, &event) != nil {
 		return nil, false, true
 	}
+	frame.hasResponse = event.Response != nil
 	responseID := event.ResponseID
 	if event.Response != nil && event.Response.ID != "" {
 		responseID = event.Response.ID
@@ -1373,7 +1461,7 @@ func (s *responsesWSSession) routeTargetEvent(body []byte) (owner *responsesWSCa
 		}
 		switch event.Type {
 		case "response.completed", "response.done":
-			status := gjson.GetBytes(body, "response.status")
+			status := gjson.GetBytes(frame.body, "response.status")
 			owner.completed = status.Str == "completed" || event.Type == "response.completed" && !status.Exists()
 			terminal = true
 		case "response.incomplete", "response.failed", "response.cancelled", "response.canceled":
@@ -1452,7 +1540,7 @@ func (s *responsesWSSession) startTargetReader(target *websocket.Conn) {
 				s.shutdown(websocket.CloseInternalServerErr, "unreserved upstream response")
 				return
 			}
-			state, drop, fatal := s.routeTargetEvent(body)
+			state, drop, fatal := s.routeTargetEvent(&incoming)
 			if drop {
 				continue
 			}
@@ -1685,11 +1773,11 @@ func (s *responsesWSSession) closeForPolicy(reason string) {
 	s.shutdown(websocket.ClosePolicyViolation, reason)
 }
 
-// Stream identity belongs to the WebSocket envelope. For the legacy wrapped
-// input, the top-level field takes precedence over response.stream_id.
+// Raw fields and unescaped strings can borrow the immutable socket frame. The
+// session owns the decoded stream ID. On wrapped input the top-level stream_id wins.
 func parseResponsesWSEnvelope(message []byte) (responsesWSCreateEvent, string, error) {
 	var event responsesWSCreateEvent
-	if err := common.Unmarshal(message, &event); err != nil {
+	if err := common.UnmarshalNoCopy(message, &event); err != nil {
 		return event, "", fmt.Errorf("invalid websocket event json: %w", err)
 	}
 	streamRaw := event.StreamID
@@ -1697,7 +1785,7 @@ func parseResponsesWSEnvelope(message []byte) (responsesWSCreateEvent, string, e
 		var wrapped struct {
 			StreamID common.RawMessage `json:"stream_id"`
 		}
-		if err := common.Unmarshal(event.Request, &wrapped); err == nil {
+		if err := common.UnmarshalNoCopy(event.Request, &wrapped); err == nil {
 			streamRaw = wrapped.StreamID
 		}
 	}
@@ -1722,12 +1810,15 @@ func newResponsesWSInvalidRequestError(err error) *types.NewAPIError {
 	return types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 }
 
-// normalizeResponsesWSCreateEvent builds the HTTP-shaped request body from a
-// response.create whose envelope the read loop already parsed and validated.
-// The body is the message with the WebSocket members removed, and is decoded
-// once as the typed request; the envelope is not parsed again.
+// normalizeResponsesWSCreateEvent uses the parsed response.create envelope to
+// strip WebSocket members and decode the HTTP-shaped body as a typed request.
 func normalizeResponsesWSCreateEvent(message []byte, event responsesWSCreateEvent, streamID string) (responsesWSCreateRequest, error) {
-	create := responsesWSCreateRequest{StreamID: streamID, Generate: event.Generate, EventID: event.EventID}
+	// The active request can outlive the frame once the runner switches to the HTTP body.
+	create := responsesWSCreateRequest{
+		StreamID: streamID,
+		Generate: bytes.Clone(event.Generate),
+		EventID:  strings.Clone(event.EventID),
+	}
 	// Edit the wrapped request on its own so outer fields cannot enter the HTTP body.
 	source := message
 	if len(event.Request) > 0 {

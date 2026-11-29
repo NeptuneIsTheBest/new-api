@@ -13,11 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/openai/openai-go/packages/ssestream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -266,6 +268,36 @@ func TestSSEOutput(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestResponseChunkDataMultiline(t *testing.T) {
+	const eventType = "response.output_text.delta"
+	const typeLine = `  "type": "response.output_text.delta",`
+	const deltaLine = `  "delta": "hello\nworld"`
+	const data = "{\r\n" + typeLine + "\r\r" + deltaLine + "\n}\r"
+
+	recorder := &sseOutputRecorder{ResponseRecorder: httptest.NewRecorder()}
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c.Header("Cache-Control", "private, no-store")
+	require.NoError(t, ResponseChunkData(c, dto.ResponsesStreamResponse{Type: eventType}, data))
+
+	response := recorder.Result()
+	decoder := ssestream.NewDecoder(response)
+	defer decoder.Close()
+	require.True(t, decoder.Next())
+	event := decoder.Event()
+	assert.Equal(t, eventType, event.Type)
+	var decoded dto.ResponsesStreamResponse
+	require.NoError(t, common.Unmarshal(event.Data, &decoded))
+	assert.Equal(t, dto.ResponsesStreamResponse{Type: eventType, Delta: "hello\nworld"}, decoded)
+	assert.False(t, decoder.Next())
+	assert.NoError(t, decoder.Err())
+
+	want := "event: " + eventType + "\ndata: {\ndata: " + typeLine +
+		"\ndata: \ndata: " + deltaLine + "\ndata: }\ndata: \n\n"
+	assert.Equal(t, []string{want}, recorder.flushedBodies)
+	assert.Equal(t, "private, no-store", response.Header.Get("Cache-Control"))
 }
 
 // ---------- Basic correctness ----------
