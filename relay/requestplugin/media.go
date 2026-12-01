@@ -13,11 +13,11 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/webp"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/tidwall/gjson"
 	"golang.org/x/image/draw"
 	"golang.org/x/image/riff"
 	"golang.org/x/image/vp8"
@@ -88,91 +88,147 @@ func scanMedia(body []byte) ([]byte, []inlineMedia) {
 	if !bytes.Contains(body, []byte("base64")) && !bytes.Contains(body, []byte("nlineData")) && !bytes.Contains(body, []byte("nline_data")) && !bytes.Contains(body, []byte("input_audio")) {
 		return body, nil
 	}
-	var view bytes.Buffer
-	view.Grow(len(body))
-	var media []inlineMedia
-	walkMedia(gjson.ParseBytes(body), "", "", &view, &media)
-	if len(media) == 0 {
+	var scan mediaScan
+	scan.walk(ojson.ParseBytes(body), "", "")
+	if len(scan.media) == 0 {
 		return body, nil
 	}
-	return view.Bytes(), media
+
+	view := make([]byte, 0, scan.viewSize)
+	start := 0
+	for _, replacement := range scan.replacements {
+		view = appendCompactFragment(view, body[start:replacement.start], replacement.viewOffset-len(view))
+		view = append(view, replacement.placeholder...)
+		start = replacement.end
+	}
+	return appendCompactFragment(view, body[start:], scan.viewSize-len(view)), scan.media
 }
 
-func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, media *[]inlineMedia) {
+type mediaReplacement struct {
+	start, end  int // range of the quoted media string in the input
+	viewOffset  int // start of the placeholder in the compact view
+	placeholder string
+}
+
+type mediaScan struct {
+	media        []inlineMedia
+	replacements []mediaReplacement
+	viewSize     int // compact JSON bytes, including placeholders
+}
+
+func (s *mediaScan) add(value ojson.Result, item inlineMedia) {
+	placeholder := `"` + mediaRef(len(s.media)) + `"`
+	s.replacements = append(s.replacements, mediaReplacement{
+		start: value.Index, end: value.Index + len(value.Raw),
+		viewOffset: s.viewSize, placeholder: placeholder,
+	})
+	s.viewSize += len(placeholder)
+	s.media = append(s.media, item)
+}
+
+func (s *mediaScan) walk(value ojson.Result, pointer, key string) {
 	switch {
 	case value.IsObject():
 		mimeMember := ""
-		if value.Get("type").Str == "base64" && value.Get("media_type").Type == gjson.String {
+		if value.Get("type").Str == "base64" && value.Get("media_type").Type == ojson.String {
 			mimeMember = "media_type"
 		} else if key == "inlineData" || key == "inline_data" {
 			for _, name := range []string{"mimeType", "mime_type"} {
-				if value.Get(name).Type == gjson.String {
+				if value.Get(name).Type == ojson.String {
 					mimeMember = name
 				}
 			}
-		} else if key == "input_audio" && value.Get("format").Type == gjson.String {
+		} else if key == "input_audio" && value.Get("format").Type == ojson.String {
 			mimeMember = "format"
 		}
-		view.WriteByte('{')
+		s.viewSize++ // {
 		first := true
-		own := len(*media)
+		own := len(s.media)
 		filename := ""
-		value.ForEach(func(name, member gjson.Result) bool {
+		value.ForEach(func(name, member ojson.Result) bool {
 			if !first {
-				view.WriteByte(',')
+				s.viewSize++
 			}
 			first = false
-			view.WriteString(name.Raw)
-			view.WriteByte(':')
+			s.viewSize += len(name.Raw) + 1 // quoted key and colon
 			memberPointer := pointer + "/" + escapePointer(name.String())
-			if mimeMember != "" && name.String() == "data" && member.Type == gjson.String {
+			if mimeMember != "" && name.String() == "data" && member.Type == ojson.String {
 				item := inlineMedia{path: memberPointer, mimePath: pointer + "/" + mimeMember, mime: value.Get(mimeMember).Str, data: member.Str}
 				if mimeMember == "format" {
 					item.mimePath, item.mime, item.audio = "", "audio/"+strings.ToLower(item.mime), true
 				}
-				writePlaceholder(view, media, item)
+				s.add(member, item)
 				return true
 			}
-			if name.String() == "filename" && member.Type == gjson.String {
+			if name.String() == "filename" && member.Type == ojson.String {
 				filename = member.Str
 			}
-			walkMedia(member, memberPointer, name.String(), view, media)
+			s.walk(member, memberPointer, name.String())
 			return true
 		})
-		view.WriteByte('}')
+		s.viewSize++ // }
 		// A file's name is a sibling of its data URL.
-		for index := own; filename != "" && index < len(*media); index++ {
-			if item := &(*media)[index]; strings.LastIndexByte(item.path, '/') == len(pointer) && strings.HasPrefix(item.path, pointer) {
+		for index := own; filename != "" && index < len(s.media); index++ {
+			if item := &s.media[index]; strings.LastIndexByte(item.path, '/') == len(pointer) && strings.HasPrefix(item.path, pointer) {
 				item.filename = filename
 			}
 		}
 	case value.IsArray():
-		view.WriteByte('[')
+		s.viewSize++ // [
 		index := 0
-		value.ForEach(func(_, item gjson.Result) bool {
+		value.ForEach(func(_, item ojson.Result) bool {
 			if index > 0 {
-				view.WriteByte(',')
+				s.viewSize++
 			}
-			walkMedia(item, fmt.Sprintf("%s/%d", pointer, index), "", view, media)
+			s.walk(item, fmt.Sprintf("%s/%d", pointer, index), "")
 			index++
 			return true
 		})
-		view.WriteByte(']')
-	case value.Type == gjson.String:
+		s.viewSize++ // ]
+	case value.Type == ojson.String:
 		if header, data, found := strings.Cut(value.Str, ","); found && strings.HasPrefix(header, "data:") && strings.HasSuffix(header, ";base64") {
 			mime, _, _ := strings.Cut(strings.TrimPrefix(header, "data:"), ";")
-			writePlaceholder(view, media, inlineMedia{path: pointer, mime: mime, data: data})
+			s.add(value, inlineMedia{path: pointer, mime: mime, data: data})
 			return
 		}
-		view.WriteString(value.Raw)
+		s.viewSize += len(value.Raw)
 	default:
-		view.WriteString(value.Raw)
+		s.viewSize += len(value.Raw)
 	}
 }
 
-func writePlaceholder(view *bytes.Buffer, media *[]inlineMedia, item inlineMedia) {
-	fmt.Fprintf(view, `"[media:%d]"`, len(*media))
-	*media = append(*media, item)
+// appendCompactFragment copies the JSON between two media strings. Both ends
+// are outside string literals, even when the fragment spans several containers.
+func appendCompactFragment(dst, raw []byte, compactSize int) []byte {
+	if len(raw) == compactSize {
+		return append(dst, raw...)
+	}
+	start := 0
+	quoted := false
+	for i := 0; i < len(raw); i++ {
+		if quoted {
+			next := bytes.IndexByte(raw[i:], '"')
+			if next < 0 {
+				break
+			}
+			i += next
+			// An odd run of backslashes escapes this quote.
+			backslashes := 0
+			for j := i - 1; j >= 0 && raw[j] == '\\'; j-- {
+				backslashes++
+			}
+			quoted = backslashes%2 != 0
+			continue
+		}
+		switch raw[i] {
+		case '"':
+			quoted = true
+		case ' ', '\t', '\n', '\r':
+			dst = append(dst, raw[start:i]...)
+			start = i + 1
+		}
+	}
+	return append(dst, raw[start:]...)
 }
 
 func escapePointer(token string) string {

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	"github.com/tidwall/gjson"
@@ -159,7 +160,7 @@ func CapRequestPluginRecord(record []RequestPluginRecord) []RequestPluginRecord 
 // relay request (billing.md): plugin effects on an upstream body must leave
 // them as they are. Max-token caps are not among them: settlement bills the
 // usage the upstream reports.
-var billingFields = []string{
+var billingFields = [...]string{
 	"model",
 	"stream",
 	"stream_options",
@@ -177,8 +178,11 @@ var billingFields = []string{
 // It compares values, not text: applying effects re-encodes the body, which
 // reformats members the effects leave alone.
 func SameBillingFields(before, after []byte) error {
-	for _, field := range billingFields {
-		previous, next := gjson.GetBytes(before, field), gjson.GetBytes(after, field)
+	var beforeBuf, afterBuf [len(billingFields)]ojson.Result
+	beforeFields := ojson.GetManyBytesNoCopy(beforeBuf[:], before, billingFields[:]...)
+	afterFields := ojson.GetManyBytesNoCopy(afterBuf[:], after, billingFields[:]...)
+	for i, field := range billingFields[:] {
+		previous, next := beforeFields[i], afterFields[i]
 		if previous.Exists() != next.Exists() || !reflect.DeepEqual(previous.Value(), next.Value()) {
 			return fmt.Errorf("effects must not change the billing field %s", field)
 		}
