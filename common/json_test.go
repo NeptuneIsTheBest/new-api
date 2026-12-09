@@ -286,6 +286,40 @@ func TestHostJSONCodecConformance(t *testing.T) {
 		assert.Equal(t, json.Number("9007199254740993"), value.N)
 	})
 
+	t.Run("Responses ParseInput owns strings", func(t *testing.T) {
+		// Unescaped strings can point directly into Input when decoded with borrowing.
+		for _, tt := range []struct {
+			name, input string
+			want        []dto.MediaInput
+		}{
+			{
+				name:  "top-level string",
+				input: `"describe the image"`,
+				want:  []dto.MediaInput{{Type: "input_text", Text: "describe the image"}},
+			},
+			{
+				name: "nested media",
+				input: `[{"role":"user","content":[
+					{"type":"input_text","text":"compare"},
+					{"type":"input_image","image_url":"https://example.com/image.png"},
+					{"type":"input_file","file_url":{"url":"https://example.com/report.pdf"}}
+				]}]`,
+				want: []dto.MediaInput{
+					{Type: "input_text", Text: "compare"},
+					{Type: "input_image", ImageUrl: "https://example.com/image.png"},
+					{Type: "input_file", FileUrl: "https://example.com/report.pdf"},
+				},
+			},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				req := dto.OpenAIResponsesRequest{Input: []byte(tt.input)}
+				parts := req.ParseInput()
+				clear(req.Input)
+				assert.Equal(t, tt.want, parts)
+			})
+		}
+	})
+
 	t.Run("standard error types remain available to callers", func(t *testing.T) {
 		for _, tt := range []struct {
 			name, input string

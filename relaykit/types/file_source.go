@@ -125,7 +125,8 @@ func (b *Base64Source) ClearRawData() {
 // ---------------------------------------------------------------------------
 
 func NewURLFileSource(url string) *URLSource {
-	return &URLSource{URL: url}
+	// Request cleanup keeps the source across token estimates, so detach the URL from its input.
+	return &URLSource{URL: strings.Clone(url)}
 }
 
 func NewBase64FileSource(base64Data string, mimeType string) *Base64Source {

@@ -8,10 +8,12 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
@@ -175,4 +177,41 @@ func TestCountRequestTokenMediaLoading(t *testing.T) {
 			assert.Equal(t, tc.wantTokens, tokens)
 		})
 	}
+
+	t.Run("Responses estimates own cached file URLs", func(t *testing.T) {
+		constant.GetMediaToken = true
+		var downloads atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			downloads.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(imageData.Bytes())
+		}))
+		t.Cleanup(server.Close)
+		httpClient = server.Client()
+
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-4o")
+		t.Cleanup(func() { CleanupFileSources(c) })
+		info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAIResponses, IsStream: true}
+
+		for _, part := range []string{
+			`{"type":"input_file","file_url":"` + server.URL + `"}`,
+			`{"type":"input_image","image_url":{"url":"` + server.URL + `"}}`,
+		} {
+			request := dto.OpenAIResponsesRequest{Input: []byte(`[{"role":"user","content":[` + part + `]}]`)}
+			meta := request.GetTokenCountMeta()
+			require.Len(t, meta.Files, 1)
+			tokens, err := CountRequestToken(c, meta, info)
+			require.NoError(t, err)
+			assert.Equal(t, 85+170, tokens)
+
+			url := meta.Files[0].Source.GetRawData()
+			require.Equal(t, server.URL, url)
+			offset := bytes.Index(request.Input, []byte(url))
+			require.NotEqual(t, -1, offset)
+			assert.NotSame(t, &request.Input[offset], unsafe.StringData(url), "registered URL must own its bytes")
+		}
+		assert.EqualValues(t, 1, downloads.Load())
+	})
 }

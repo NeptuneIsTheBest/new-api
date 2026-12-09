@@ -99,6 +99,41 @@ func TestTokenCountMetaCountsAgentLoopContent(t *testing.T) {
 	}
 }
 
+func TestResponsesInputMedia(t *testing.T) {
+	const input = `[{"role":"user","content":[
+		{"type":"input_text","text":"compare"},
+		{"type":"input_image","image_url":"data:image/png;base64,+/8="},
+		{"type":"input_file","file_url":{"url":"https:\/\/example.com\/report.pdf"}},
+		{"type":"output_text","text":"line one\nline two"},
+		{"type":"input_image","image_url":{"url":"https://example.com/image.png"}},
+		{"type":"input_file","file_url":"data:application/pdf;base64,+\u002F8="}
+	]}]`
+	const imageData = "data:image/png;base64,+/8="
+	const fileURL = "https://example.com/report.pdf"
+	const imageURL = "https://example.com/image.png"
+	const fileData = "data:application/pdf;base64,+/8="
+
+	request := OpenAIResponsesRequest{Input: []byte(input)}
+	meta := request.GetTokenCountMeta()
+	assert.Equal(t, "compare\nline one\nline two", meta.CombineText)
+	assert.Equal(t, []*types.FileMeta{
+		{FileType: types.FileTypeImage, Source: types.NewBase64FileSource(imageData, "")},
+		{FileType: types.FileTypeFile, Source: types.NewURLFileSource(fileURL)},
+		{FileType: types.FileTypeImage, Source: types.NewURLFileSource(imageURL)},
+		{FileType: types.FileTypeFile, Source: types.NewBase64FileSource(fileData, "")},
+	}, meta.Files)
+	assert.Equal(t, input, string(request.Input))
+
+	assert.Equal(t, []MediaInput{
+		{Type: "input_text", Text: "compare"},
+		{Type: "input_image", ImageUrl: imageData},
+		{Type: "input_file", FileUrl: fileURL},
+		{Type: "input_text", Text: "line one\nline two"},
+		{Type: "input_image", ImageUrl: imageURL},
+		{Type: "input_file", FileUrl: fileData},
+	}, request.ParseInput())
+}
+
 // Embedding input can mix bare strings with chat-style parts; text parts count
 // as text and image and video parts as files, like chat message content.
 func TestEmbeddingTokenCountMetaCountsChatStyleParts(t *testing.T) {
