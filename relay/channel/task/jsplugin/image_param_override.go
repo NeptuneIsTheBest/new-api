@@ -15,9 +15,6 @@ import (
 // plugin's final decoder, so validation, usage and response rendering agree.
 // The original request and its file references remain available for retries.
 func applyImageProtocolParamOverride(request pluginruntime.ProtocolRequestContext, info *relaycommon.RelayInfo) (pluginruntime.ProtocolRequestContext, error) {
-	if info == nil || info.ChannelMeta == nil || len(info.ParamOverride) == 0 {
-		return request, nil
-	}
 	body, ok := request.Body.(map[string]any)
 	if !ok {
 		return request, fmt.Errorf("invalid image protocol request body")

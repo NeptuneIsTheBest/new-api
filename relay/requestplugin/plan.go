@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -450,10 +451,12 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 	if call.Stage == StageOutbound || call.Stage == StageEgress {
 		request.Headers = queuedHeaders(headers)
 	}
-	for index, item := range media {
+	for index := range media {
+		item := &media[index]
 		entry := jsplugin.TransformMedia{Index: index, Path: item.path, MimeType: item.mime, Bytes: item.size()}
-		if call.Stage == StageOutbound {
-			entry.Width, entry.Height = item.dimensions()
+		if call.Stage == StageOutbound && strings.HasPrefix(item.mime, "image/") {
+			item.readImageHeader()
+			entry.Width, entry.Height = item.width, item.height
 		}
 		request.Media = append(request.Media, entry)
 	}

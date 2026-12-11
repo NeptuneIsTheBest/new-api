@@ -86,7 +86,12 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 		if pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint); ok && pinned.Plugin == a.plugin {
 			if protocolValue, present := c.Get(pluginruntime.ContextKeyProtocolRequest); present {
 				if protocolContext, valid := protocolValue.(pluginruntime.ProtocolRequestContext); valid {
-					if pinned.Protocol == pluginruntime.ProtocolOpenAIImage {
+					image := pinned.Protocol == pluginruntime.ProtocolOpenAIImage
+					override := image && info != nil && info.ChannelMeta != nil && len(info.ParamOverride) > 0
+					if err := pluginruntime.LoadRouteBodyText(c, &protocolContext.RouteRequestContext, override || a.plugin.Meta.PreservesJSONOrder()); err != nil {
+						return service.TaskErrorWrapperLocal(err, "invalid_request", http.StatusBadRequest)
+					}
+					if override {
 						var err error
 						protocolContext, err = applyImageProtocolParamOverride(protocolContext, info)
 						if err != nil {
@@ -98,6 +103,8 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 							}
 							return taskErr
 						}
+					}
+					if image {
 						c.Set(pluginruntime.ContextKeyEffectiveImageRequest, protocolContext)
 					}
 					decoded, callErr := a.plugin.CallProtocolDecode(context.WithoutCancel(c.Request.Context()), 0, pinned.Protocol, protocolContext)
@@ -132,6 +139,9 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 			if requestValue, present := c.Get(pluginruntime.ContextKeyRouteRequest); present {
 				if requestContext, valid := requestValue.(pluginruntime.RouteRequestContext); valid {
 					requestContext.Params = pluginruntime.RouteParams(c.Params, pinned.Route)
+					if err := pluginruntime.LoadRouteBodyText(c, &requestContext, a.plugin.Meta.PreservesJSONOrder()); err != nil {
+						return service.TaskErrorWrapperLocal(err, "invalid_request", http.StatusBadRequest)
+					}
 					decoded, callErr := a.plugin.CallRouteDecode(context.WithoutCancel(c.Request.Context()), 0, pinned.Route.Decode, requestContext)
 					resolved, resolvedOK, requestBodyText := decoded.Result, decoded.Result != nil, decoded.RequestBodyText
 					kind, _ := resolved["kind"].(string)

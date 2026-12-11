@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"mime"
 	"net/http"
 	"slices"
@@ -202,17 +203,18 @@ type reportTarget struct {
 	instance *request_plugin_setting.Instance
 }
 
-// reportJob is a finished request waiting for its report hooks: the copies
-// the request goroutine took before the request context is recycled. A
-// worker builds the record from them.
+// reportJob keeps a finished request for its hooks after Gin recycles the
+// context. A disk body is held by an independent reader until the worker runs.
 type reportJob struct {
 	targets []reportTarget
 	tctx    jsplugin.TransformContext
 	record  reportRecord
-	// body is the client body after ingress; nil when it is not JSON.
-	body     []byte
-	response []byte
-	size     int64
+	// The JSON client body after ingress is either immutable memory or a file.
+	body       []byte
+	bodyReader io.ReadCloser
+	bodySize   int64
+	response   []byte
+	size       int64
 	// taskData and taskURL are the result of a task, which run reads.
 	taskData []byte
 	taskURL  string
@@ -220,8 +222,8 @@ type reportJob struct {
 
 // Report hands a finished relay request to the report hooks of its plan:
 // once, after the client has the response and the request has settled,
-// whether it succeeded or failed. It copies what the record needs and queues
-// it; the hooks run on the report workers, and a full queue drops the
+// whether it succeeded or failed. It queues the record metadata and body;
+// the hooks run on the report workers, and a full queue drops the
 // request. info is nil when the request ended before its RelayInfo existed;
 // ingressRecord is then its public record. apiErr is the error the client
 // received.
@@ -254,10 +256,11 @@ func Report(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInf
 	if jsonRequest(c) {
 		storage, _ = common.GetBodyStorage(c)
 	}
-	size := int64(len(kept))
+	var bodySize int64
 	if storage != nil {
-		size += storage.Size()
+		bodySize = storage.Size()
 	}
+	size := bodySize + int64(len(kept))
 	if !reports.admit(size) {
 		return
 	}
@@ -297,11 +300,6 @@ func Report(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInf
 		firstResponse := info.FirstResponseTime.Sub(info.StartTime).Milliseconds()
 		job.record.FirstResponseMs = &firstResponse
 	}
-	if storage != nil {
-		if body, err := storage.Bytes(); err == nil {
-			job.body = slices.Clone(body)
-		}
-	}
 	if params, ok := common.GetContextKeyType[*model.RecordConsumeLogParams](c, constant.ContextKeyConsumeLog); ok && params != nil {
 		usage := map[string]any{"promptTokens": params.PromptTokens, "completionTokens": params.CompletionTokens}
 		other := params.Other.Snapshot()
@@ -317,6 +315,14 @@ func Report(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInf
 	job.record.Cost.USD = float64(job.record.Cost.Quota) / common.QuotaPerUnit
 	if apiErr != nil {
 		job.record.Error = newReportError(format, apiErr, common.UpstreamAddresses(c))
+	}
+	if storage != nil {
+		if storage.IsDisk() {
+			job.bodyReader, _ = storage.NewReader()
+			job.bodySize = bodySize
+		} else if body, err := storage.Bytes(); err == nil {
+			job.body = body
+		}
 	}
 	reports.push(job)
 }
@@ -334,6 +340,20 @@ func newReportError(format types.RelayFormat, apiErr *types.NewAPIError, upstrea
 	return reported
 }
 
+// requestBody releases the file as soon as its bytes are read, before any
+// hook can block. A failed read leaves the same null body as a failed open.
+func (job *reportJob) requestBody() []byte {
+	if job.bodyReader == nil {
+		return job.body
+	}
+	defer job.bodyReader.Close()
+	body := make([]byte, job.bodySize)
+	if _, err := io.ReadFull(job.bodyReader, body); err != nil {
+		return nil
+	}
+	return body
+}
+
 // run builds the record and calls each instance's report hook in plan order.
 // A failure is logged by plugin key, instance id and error class only.
 func (job *reportJob) run() {
@@ -342,14 +362,15 @@ func (job *reportJob) run() {
 			common.SysError(common.LogText("request plugin report panicked: %v", recovered))
 		}
 	}()
+	body := job.requestBody()
 	record := job.record
 	if record.RequestPlugins == nil {
 		record.RequestPlugins = []relaycommon.RequestPluginRecord{}
 	} else {
 		record.RequestPlugins = relaycommon.CapRequestPluginRecord(record.RequestPlugins)
 	}
-	if job.body != nil && gjson.ValidBytes(job.body) {
-		view, media := scanMedia(job.body)
+	if body != nil && gjson.ValidBytes(body) {
+		view, media := scanMedia(body)
 		record.Request.Body = view
 		for index, item := range media {
 			record.Request.Media = append(record.Request.Media, jsplugin.TransformMedia{Index: index, Path: item.path, MimeType: item.mime, Bytes: item.size()})
@@ -485,6 +506,9 @@ func (q *reportQueue) push(job *reportJob) {
 	select {
 	case q.jobs <- job:
 	default:
+		if job.bodyReader != nil {
+			_ = job.bodyReader.Close()
+		}
 		q.bytes.Add(-job.size)
 		q.drop()
 	}

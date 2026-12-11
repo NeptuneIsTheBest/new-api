@@ -232,6 +232,10 @@ func PrepareTaskPluginRoute() gin.HandlerFunc {
 			if !allowed {
 				reason, detail = "model_not_allowed", fmt.Sprintf("model %q is not allowed on this route", claimedModel)
 			} else {
+				if err := pluginruntime.LoadRouteBodyText(c, &candidateContext, candidate.Plugin.Meta.PreservesJSONOrder()); err != nil {
+					abortTaskPluginRouteErrorDetail(c, invalidRequestStatus(err), err.Error())
+					return
+				}
 				decoded, callErr := candidate.Plugin.CallRouteDecode(c.Request.Context(), 0, candidate.Route.Decode, candidateContext)
 				if callErr != nil {
 					reason, detail = "hook_failed", taskPluginHookDetail(callErr)
@@ -860,6 +864,10 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 			candidateContext := protocolContext
 			candidateContext.Protocol = candidate.Protocol
 			candidateContext.Operation = candidate.Operation.Name
+			if err := pluginruntime.LoadRouteBodyText(c, &candidateContext.RouteRequestContext, candidate.Plugin.Meta.PreservesJSONOrder()); err != nil {
+				abortWithOpenAiMessage(c, http.StatusBadRequest, err.Error())
+				return
+			}
 			// Parsing belongs to durable submission; disconnecting only stops
 			// the later Responses observation.
 			decoded, callErr := candidate.Plugin.CallProtocolDecode(context.WithoutCancel(c.Request.Context()), pluginruntime.DefaultCallTimeout, candidate.Protocol, candidateContext)
@@ -1085,25 +1093,9 @@ func buildTaskPluginRouteRequest(c *gin.Context) (pluginruntime.RouteRequestCont
 	}
 	switch {
 	case mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"):
-		storage, storageErr := common.GetBodyStorage(c)
-		if storageErr != nil {
-			return requestContext, storageErr
-		}
-		raw, bytesErr := storage.Bytes()
-		if bytesErr != nil {
-			return requestContext, bytesErr
-		}
-		if !utf8.Valid(raw) {
-			return requestContext, fmt.Errorf("JSON body must be valid UTF-8")
-		}
-		var value any
-		if err = common.UnmarshalNoCopy(raw, &value); err != nil {
+		if err := pluginruntime.DecodeRouteJSONBody(c, &requestContext); err != nil {
 			return requestContext, err
 		}
-		requestContext.Body = map[string]any{"kind": string(pluginruntime.BodyJSON), "value": value}
-		// Body storage never changes its bytes in place (a rewrite stores a
-		// new copy), so the text needs no copy of its own.
-		requestContext.BodyText = raw
 	case mediaType == "application/x-www-form-urlencoded":
 		storage, storageErr := common.GetBodyStorage(c)
 		if storageErr != nil {

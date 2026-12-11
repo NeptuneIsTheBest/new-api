@@ -3,16 +3,18 @@ package requestplugin
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"runtime"
 	"strings"
 	"sync"
 
+	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/webp"
 	"github.com/QuantumNous/new-api/common"
@@ -62,6 +64,9 @@ type inlineMedia struct {
 	filename string
 	// audio marks input_audio data, whose format names its mime type.
 	audio bool
+	// The outbound hook and the encoder share the header read from data.
+	format        string
+	width, height int
 }
 
 // size is the decoded byte length of the payload.
@@ -69,17 +74,15 @@ func (m inlineMedia) size() int {
 	return len(m.data)*3/4 - strings.Count(m.data[max(0, len(m.data)-2):], "=")
 }
 
-// dimensions reads the pixel size of an image from its header; zero when the
-// media is not an image the host decodes.
-func (m inlineMedia) dimensions() (int, int) {
-	if !strings.HasPrefix(m.mime, "image/") {
-		return 0, 0
+func (m inlineMedia) reader() io.Reader {
+	return base64.NewDecoder(base64.StdEncoding, strings.NewReader(m.data))
+}
+
+func (m *inlineMedia) readImageHeader() {
+	config, format, err := image.DecodeConfig(m.reader())
+	if err == nil {
+		m.format, m.width, m.height = format, config.Width, config.Height
 	}
-	config, _, err := image.DecodeConfig(base64.NewDecoder(base64.StdEncoding, strings.NewReader(m.data)))
-	if err != nil {
-		return 0, 0
-	}
-	return config.Width, config.Height
 }
 
 // scanMedia finds the inline media of a JSON body and returns the body with
@@ -282,37 +285,77 @@ func (p *imageReencodePool) reencode(ctx context.Context, media []inlineMedia, e
 	return results
 }
 
-// reencodeMedia decodes an inline image and encodes it again as a
-// media.reencode effect asks. It returns the json.patch operations that
-// replace the media string and its mime type, and the change for the public
-// record; none when the new bytes are not smaller or the image is an
-// animated GIF or over the limits.
-func reencodeMedia(ctx context.Context, item inlineMedia, effect requestpatch.Effect) ([]requestpatch.Operation, *relaycommon.RequestPluginMediaChange, error) {
-	raw, err := base64.StdEncoding.DecodeString(item.data)
-	if err != nil {
-		return nil, nil, fmt.Errorf("media %s is not valid base64", item.path)
+// decodeImage returns the image and its original file size. Animated GIFs
+// and images over the pixel limit are skipped before decoding pixels.
+func (m inlineMedia) decodeImage(ctx context.Context, effect requestpatch.Effect) (image.Image, int, error) {
+	if m.format == "" {
+		m.readImageHeader()
 	}
-	config, format, err := image.DecodeConfig(bytes.NewReader(raw))
-	if err != nil {
-		return nil, nil, fmt.Errorf("media %s is not a jpeg, png, gif or webp image", item.path)
+	overLimit := int64(m.width)*int64(m.height) > maxReencodePixels
+	streamPNG := m.format == "png" && effect.Format == "webp" && effect.MaxSide == 0
+	var raw []byte
+	var size int
+	var err error
+	if streamPNG || overLimit || m.format == "" {
+		// A PNG decoder stops at IEND. Check the entire Base64 string,
+		// including trailing input, and count the actual file bytes.
+		size, err = base64.StdEncoding.ValidateString(m.data)
+	} else {
+		raw, err = base64.StdEncoding.DecodeString(m.data)
+		size = len(raw)
 	}
-	if int64(config.Width)*int64(config.Height) > maxReencodePixels || format == "gif" && gifAnimated(raw) {
-		return nil, nil, nil
+	if err != nil {
+		return nil, 0, fmt.Errorf("media %s is not valid base64", m.path)
+	}
+	if m.format == "" {
+		return nil, 0, fmt.Errorf("media %s is not a jpeg, png, gif or webp image", m.path)
+	}
+	if overLimit || m.format == "gif" && gifAnimated(raw) {
+		return nil, 0, nil
 	}
 	// With a VP8X chunk the size read above is the canvas the chunk declares,
 	// while the decoder decodes the frame at its own size: the two must agree
 	// for the pixel bound to hold.
-	if format == "webp" {
-		if width, height, err := webpFrameSize(raw); err != nil || width != config.Width || height != config.Height {
-			return nil, nil, fmt.Errorf("media %s cannot be decoded", item.path)
+	if m.format == "webp" {
+		if width, height, err := webpFrameSize(raw); err != nil || width != m.width || height != m.height {
+			return nil, 0, fmt.Errorf("media %s cannot be decoded", m.path)
 		}
 	}
 	if err = ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, 0, err
 	}
-	img, _, err := image.Decode(bytes.NewReader(raw))
+	var img image.Image
+	if streamPNG {
+		img, err = png.Decode(m.reader())
+	} else {
+		img, _, err = image.Decode(bytes.NewReader(raw))
+	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("media %s cannot be decoded", item.path)
+		return nil, 0, fmt.Errorf("media %s cannot be decoded", m.path)
+	}
+	return img, size, nil
+}
+
+var errImageNotSmaller = errors.New("re-encoded image is not smaller")
+
+type smallerImageWriter struct {
+	dst          *bytes.Buffer
+	originalSize int
+}
+
+func (w smallerImageWriter) Write(p []byte) (int, error) {
+	if len(p) >= w.originalSize-w.dst.Len() {
+		return 0, errImageNotSmaller
+	}
+	return w.dst.Write(p)
+}
+
+// reencodeMedia returns the patch and log entry only when the encoded
+// image is smaller than the original.
+func reencodeMedia(ctx context.Context, item inlineMedia, effect requestpatch.Effect) ([]requestpatch.Operation, *relaycommon.RequestPluginMediaChange, error) {
+	img, originalSize, err := item.decodeImage(ctx, effect)
+	if err != nil || img == nil {
+		return nil, nil, err
 	}
 	bounds := img.Bounds()
 	if longest := max(bounds.Dx(), bounds.Dy()); effect.MaxSide > 0 && longest > effect.MaxSide {
@@ -322,9 +365,12 @@ func reencodeMedia(ctx context.Context, item inlineMedia, effect requestpatch.Ef
 		draw.CatmullRom.Scale(scaled, scaled.Bounds(), img, bounds, draw.Src, nil)
 		img = scaled
 	}
-	opaque, known := img.(interface{ Opaque() bool })
-	transparent := !known || !opaque.Opaque()
 	target := effect.Format
+	transparent := false
+	if target == "auto" || target == "jpeg" {
+		opaque, known := img.(interface{ Opaque() bool })
+		transparent = !known || !opaque.Opaque()
+	}
 	if target == "auto" {
 		target = "jpeg"
 		if transparent {
@@ -351,23 +397,27 @@ func reencodeMedia(ctx context.Context, item inlineMedia, effect requestpatch.Ef
 	case "png":
 		err = png.Encode(&encoded, img)
 	case "webp":
-		err = webp.Encode(&encoded, img)
+		err = webp.Encode(smallerImageWriter{dst: &encoded, originalSize: originalSize}, img)
+		if errors.Is(err, errImageNotSmaller) {
+			return nil, nil, nil
+		}
 	default:
 		return nil, nil, fmt.Errorf("format %q is not supported", effect.Format)
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("media %s cannot be encoded as %s", item.path, target)
 	}
-	if encoded.Len() >= len(raw) {
+	if encoded.Len() >= originalSize {
 		return nil, nil, nil
 	}
 
 	mime := "image/" + target
-	payload := base64.StdEncoding.EncodeToString(encoded.Bytes())
+	var value []byte
 	if item.mimePath == "" {
-		payload = "data:" + mime + ";base64," + payload
+		value, err = common.Marshal(base64.EncodeDataURL(mime, encoded.Bytes()))
+	} else {
+		value, err = common.Marshal(encoded.Bytes())
 	}
-	value, err := common.Marshal(payload)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -380,7 +430,7 @@ func reencodeMedia(ctx context.Context, item inlineMedia, effect requestpatch.Ef
 		ops = append(ops, requestpatch.Operation{Op: "replace", Path: item.mimePath, Value: mimeValue})
 	}
 	return ops, &relaycommon.RequestPluginMediaChange{
-		From:     relaycommon.RequestPluginMediaForm{Mime: item.mime, Bytes: len(raw)},
+		From:     relaycommon.RequestPluginMediaForm{Mime: item.mime, Bytes: originalSize},
 		To:       relaycommon.RequestPluginMediaForm{Mime: mime, Bytes: encoded.Len()},
 		Lossless: target != "jpeg",
 	}, nil

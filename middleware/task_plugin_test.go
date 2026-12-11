@@ -22,6 +22,8 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	builtinplugins "github.com/QuantumNous/new-api/plugins"
+	taskjsplugin "github.com/QuantumNous/new-api/relay/channel/task/jsplugin"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
@@ -108,10 +110,40 @@ export function parseTaskResult() { return {status: "SUCCESS"}; }
 	assert.Equal(t, http.StatusNoContent, recorder.Code)
 }
 
+type countedTaskBody struct {
+	common.BodyStorage
+	fullReads   int
+	readerOpens int
+}
+
+func (b *countedTaskBody) Bytes() ([]byte, error) {
+	b.fullReads++
+	return b.BodyStorage.Bytes()
+}
+
+func (b *countedTaskBody) NewReader() (io.ReadCloser, error) {
+	b.readerOpens++
+	return b.BodyStorage.NewReader()
+}
+
+func countTaskDiskBody(t *testing.T, c *gin.Context) *countedTaskBody {
+	t.Helper()
+	storage, err := common.GetBodyStorage(c)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, storage.Close()) })
+	require.True(t, storage.IsDisk())
+	body := &countedTaskBody{BodyStorage: storage}
+	c.Set(common.KeyBodyStorage, body)
+	return body
+}
+
 // Native routes and the generic submit entry hand a plugin declaring
 // json-order@1 the client's member order and keep its decoded requestBody as
 // ordered JSON text beside the Go value; other plugins see sorted members.
 func TestTaskPluginEntriesKeepJSONOrderForDeclaringPlugins(t *testing.T) {
+	previous := common.GetDiskCacheConfig()
+	common.SetDiskCacheConfig(common.DiskCacheConfig{Enabled: true, ThresholdMB: 0, MaxSizeMB: 16, Path: t.TempDir()})
+	t.Cleanup(func() { common.SetDiskCacheConfig(previous) })
 	source := `
 export const meta = {
   apiVersion: 1, key: "route-order-test", name: "Order", version: "1.0.0", author: {name: "Test"},
@@ -130,21 +162,37 @@ export function parseSubmitResponse() { return {taskId: "one"}; }
 export function buildQueryRequest() { return {url: "https://example.com"}; }
 export function parseTaskResult() { return {status: "SUCCESS"}; }
 `
+	plainSource := strings.Replace(source, `requiredCapabilities: ["json-order@1"],`, "", 1)
 	cases := []struct {
-		name     string
-		source   string
-		wantText string
-		wantKeys []any
+		name            string
+		source          string
+		scopedCandidate bool
+		wantText        string
+		wantKeys        []any
 	}{
 		{name: "declared", source: source, wantText: `{"keys":["zeta","alpha"],"state":{"zeta":1,"alpha":2}}`, wantKeys: []any{"zeta", "alpha"}},
-		{name: "undeclared", source: strings.Replace(source, `requiredCapabilities: ["json-order@1"],`, "", 1), wantKeys: []any{"alpha", "zeta"}},
+		{name: "undeclared", source: plainSource, wantKeys: []any{"alpha", "zeta"}},
+		{name: "ordered candidate excluded by model", source: plainSource, scopedCandidate: true, wantKeys: []any{"alpha", "zeta"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			plugin := compileTaskRoutePlugin(t, tc.source)
+			pinned := jsplugin.PinnedRoute{Plugin: plugin, Route: plugin.Meta.Routes[0]}
+			if tc.scopedCandidate {
+				scoped := compileTaskRoutePlugin(t, strings.NewReplacer(
+					`key: "route-order-test"`, `key: "scoped-order-test"`,
+					`models: ["m"]`, `models: ["other"]`,
+					`type: "submit"`, `type: "submit", models: ["other"]`,
+				).Replace(source))
+				pinned.Candidates = []jsplugin.RouteBinding{{Plugin: plugin, Route: pinned.Route}, {Plugin: scoped, Route: scoped.Meta.Routes[0]}}
+			}
 			router := gin.New()
 			reached := false
-			router.POST("/vendor/eval", pinTaskPluginRoute(plugin, 0), PrepareTaskPluginRoute(), func(c *gin.Context) {
+			var disk *countedTaskBody
+			router.POST("/vendor/eval", func(c *gin.Context) {
+				disk = countTaskDiskBody(t, c)
+				c.Set(jsplugin.ContextKeyPinnedRoute, pinned)
+			}, PrepareTaskPluginRoute(), func(c *gin.Context) {
 				reached = true
 				request, ok := c.MustGet("task_request").(map[string]any)
 				require.True(t, ok)
@@ -152,8 +200,11 @@ export function parseTaskResult() { return {status: "SUCCESS"}; }
 				text, exists := c.Get(jsplugin.ContextKeyRequestBodyText)
 				if tc.wantText == "" {
 					assert.False(t, exists)
+					assert.Zero(t, disk.fullReads)
+					assert.Nil(t, c.MustGet(jsplugin.ContextKeyRouteRequest).(jsplugin.RouteRequestContext).BodyText)
 				} else {
 					assert.Equal(t, json.RawMessage(tc.wantText), text)
+					assert.Equal(t, 1, disk.fullReads)
 				}
 				c.Status(http.StatusNoContent)
 			})
@@ -179,12 +230,73 @@ export function parseTaskResult() { return {status: "SUCCESS"}; }
 		c.Request.Header.Set("Content-Type", "application/json")
 
 		PrepareTaskPluginSubmit()(c)
+		t.Cleanup(func() { common.CleanupBodyStorage(c) })
 
 		require.False(t, c.IsAborted(), recorder.Body.String())
 		text, exists := c.Get(jsplugin.ContextKeyRequestBodyText)
 		require.True(t, exists)
 		assert.Equal(t, json.RawMessage(`{"model":"doc","zeta":1,"alpha":2}`), text)
 	})
+}
+
+func TestSharedImagePluginsLoadTextOncePerRequestBody(t *testing.T) {
+	previous := common.GetDiskCacheConfig()
+	common.SetDiskCacheConfig(common.DiskCacheConfig{Enabled: true, ThresholdMB: 0, MaxSizeMB: 16, Path: t.TempDir()})
+	t.Cleanup(func() { common.SetDiskCacheConfig(previous) })
+	const path = "/v1/images/generations"
+	const decode = `return {model:ctx.model,requestBody:{keys:Object.keys(ctx.body.value.state),format:ctx.body.value.response_format || "original"}};`
+	registry := jsplugin.NewRegistry()
+	plain, err := registry.Register(taskProtocolPluginSource("image-a", "1.0.0", `["m"]`, path, decode), jsplugin.Options{})
+	require.NoError(t, err)
+	source := taskProtocolPluginSource("image-b", "1.0.0", `["m"]`, path, decode)
+	ordered, err := registry.Register(strings.Replace(source, "protocols:", `requiredCapabilities: ["json-order@1"], protocols:`, 1), jsplugin.Options{})
+	require.NoError(t, err)
+	pin, ok := lookupTaskPluginEndpoint(registry.Generation(), http.MethodPost, path, "m")
+	require.True(t, ok)
+	require.Same(t, plain, pin.Plugin)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Set(jsplugin.ContextKeyPinnedEndpoint, pin)
+	c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"m","state":{"z":1,"a":2}}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	first := countTaskDiskBody(t, c)
+	PrepareTaskPluginEndpoint()(c)
+	require.False(t, c.IsAborted(), recorder.Body.String())
+	require.Len(t, c.MustGet(jsplugin.ContextKeyPinnedEndpoint).(jsplugin.PinnedEndpoint).Candidates, 2)
+	assert.Equal(t, 1, first.fullReads)
+	assert.Zero(t, first.readerOpens)
+	assert.Equal(t, []any{"a", "z"}, c.MustGet("task_request").(map[string]any)["keys"])
+
+	// The next ordered decode reads the same bytes as the first one.
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "m", TaskRelayInfo: &relaycommon.TaskRelayInfo{},
+		ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: "https://example.com", UpstreamModelName: "m"},
+	}
+	attempt := func(plugin *jsplugin.LoadedPlugin, override map[string]any) map[string]any {
+		t.Helper()
+		pin.Plugin = plugin
+		c.Set(jsplugin.ContextKeyPinnedEndpoint, pin)
+		info.ParamOverride = override
+		adaptor := taskjsplugin.New(plugin)
+		adaptor.Init(info)
+		require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
+		return c.MustGet("task_request").(map[string]any)
+	}
+	assert.Equal(t, []any{"z", "a"}, attempt(ordered, nil)["keys"])
+	assert.Equal(t, 1, first.fullReads)
+
+	common.CleanupBodyStorage(c)
+	c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"m","state":{"y":3,"b":4},"id":9007199254740993}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	next := countTaskDiskBody(t, c)
+	require.Nil(t, RefreshTaskPluginRequest(c))
+	assert.Equal(t, []any{"b", "y"}, attempt(plain, nil)["keys"])
+	assert.Zero(t, next.fullReads)
+	assert.Equal(t, "url", attempt(plain, map[string]any{"response_format": "url"})["format"])
+	effective := c.MustGet(jsplugin.ContextKeyEffectiveImageRequest).(jsplugin.ProtocolRequestContext)
+	assert.Contains(t, string(effective.BodyText), `"id":9007199254740993`)
+	assert.Equal(t, map[string]any{"keys": []any{"y", "b"}, "format": "original"}, attempt(ordered, nil))
+	assert.Equal(t, 1, next.fullReads)
 }
 
 func TestPrepareTaskPluginNativeRoutePassesMultipartToDecoder(t *testing.T) {
@@ -452,6 +564,9 @@ func TestTaskPluginModelRewriteKeepsBorrowedBodies(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/body", strings.NewReader(original))
 			c.Request.Header.Set("Content-Type", "application/json")
+			c.Set(jsplugin.ContextKeyPinnedRoute, jsplugin.PinnedRoute{Plugin: &jsplugin.LoadedPlugin{
+				Meta: jsplugin.Meta{RequiredCapabilities: []string{jsplugin.CapabilityJSONOrder}},
+			}, Route: jsplugin.Route{Type: jsplugin.RouteTypeSubmit}})
 			t.Cleanup(func() { common.CleanupBodyStorage(c) })
 			request, err := buildTaskPluginRouteRequest(c)
 			require.NoError(t, err)
@@ -475,6 +590,32 @@ func TestTaskPluginModelRewriteKeepsBorrowedBodies(t *testing.T) {
 }
 
 func TestBuildTaskPluginRouteRequestRejectsUnsafeBodies(t *testing.T) {
+	t.Run("disk JSON validates across buffer boundaries", func(t *testing.T) {
+		previous := common.GetDiskCacheConfig()
+		common.SetDiskCacheConfig(common.DiskCacheConfig{Enabled: true, ThresholdMB: 0, MaxSizeMB: 16, Path: t.TempDir()})
+		t.Cleanup(func() { common.SetDiskCacheConfig(previous) })
+		prefix := `{"text":"`
+		padding := strings.Repeat("x", (256<<10)-1-len(prefix))
+		for _, tc := range []struct{ suffix, wantError string }{
+			{`界"}`, ""},
+			{"\xe7\x95\"}", "valid UTF-8"},
+			{`界"} {}`, "multiple JSON values"},
+		} {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/body", strings.NewReader(prefix+padding+tc.suffix))
+			c.Request.Header.Set("Content-Type", "application/problem+json")
+			disk := countTaskDiskBody(t, c)
+			request, err := buildTaskPluginRouteRequest(c)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+			} else {
+				require.NoError(t, err)
+				body := request.Body.(map[string]any)["value"].(map[string]any)
+				assert.Equal(t, padding+"界", body["text"])
+			}
+			assert.Zero(t, disk.fullReads)
+		}
+	})
 	tests := []struct {
 		name        string
 		contentType string

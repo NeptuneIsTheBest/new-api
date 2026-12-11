@@ -708,7 +708,8 @@ func TestMediaReencodeLosslessWebP(t *testing.T) {
 	var buffer bytes.Buffer
 	require.NoError(t, (&png.Encoder{CompressionLevel: png.NoCompression}).Encode(&buffer, source))
 	original := buffer.Len()
-	body := `{"model":"gpt-up","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,` + base64.StdEncoding.EncodeToString(buffer.Bytes()) + `"}}]}]}`
+	payload := base64.StdEncoding.EncodeToString(buffer.Bytes())
+	body := `{"model":"gpt-up","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,` + payload[:76] + `\r\n` + payload[76:] + `"}}]}]}`
 	setupPlugins(t, `[{"id":"rp","name":"Rp","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"outbound":[
 		{"type":"media.reencode","media":0,"format":"webp"}]}}}]`)
 
@@ -731,6 +732,21 @@ func TestMediaReencodeLosslessWebP(t *testing.T) {
 	assert.Equal(t, []relaycommon.RequestPluginMediaChange{{Index: 0,
 		From: relaycommon.RequestPluginMediaForm{Mime: "image/png", Bytes: original},
 		To:   relaycommon.RequestPluginMediaForm{Mime: "image/webp", Bytes: len(encoded)}, Lossless: true}}, outcome.Record[0].Media)
+
+	// Encoding the same WebP again reaches the original size.
+	same := NewPlan().Run(t.Context(), Call{Stage: StageOutbound, Body: outcome.Body})
+	require.Nil(t, same.Failed)
+	assert.Equal(t, outcome.Body, same.Body)
+	require.Len(t, same.Record, 1)
+	assert.Empty(t, same.Record[0].Media)
+
+	// A valid PNG followed by corrupt Base64 must fail even after IEND.
+	bad := []byte(`{"image":"data:image/png;base64,` + payload + `!"}`)
+	outcome = NewPlan().Run(t.Context(), Call{Stage: StageOutbound, Body: bad})
+	require.NotNil(t, outcome.Failed)
+	assert.Equal(t, errorMedia, outcome.Failed.Class)
+	assert.Contains(t, outcome.Failed.Detail, "media /image is not valid base64")
+	assert.Equal(t, bad, outcome.Body)
 }
 
 // netPlugin posts to its instance's service from ingress and report. The
@@ -1001,6 +1017,143 @@ func TestReportResponses(t *testing.T) {
 	}
 }
 
+type countedReportReader struct {
+	io.ReadCloser
+	read, closes int
+	panicOnRead  bool
+}
+
+func (r *countedReportReader) Read(p []byte) (int, error) {
+	if r.panicOnRead {
+		panic("report read failed")
+	}
+	n, err := r.ReadCloser.Read(p)
+	r.read += n
+	return n, err
+}
+
+func (r *countedReportReader) Close() error {
+	r.closes++
+	return r.ReadCloser.Close()
+}
+
+type reportDiskBody struct {
+	common.BodyStorage
+	reader    *countedReportReader
+	fullReads int
+	openErr   error
+}
+
+func (b *reportDiskBody) Bytes() ([]byte, error) {
+	b.fullReads++
+	return b.BodyStorage.Bytes()
+}
+
+func (b *reportDiskBody) NewReader() (io.ReadCloser, error) {
+	if b.openErr != nil {
+		return nil, b.openErr
+	}
+	reader, err := b.BodyStorage.NewReader()
+	if err != nil {
+		return nil, err
+	}
+	b.reader = &countedReportReader{ReadCloser: reader}
+	return b.reader, nil
+}
+
+func TestReportReadsDiskAfterRequestCleanup(t *testing.T) {
+	server, received := newService(t)
+	setupPlugins(t, `[]`)
+	registerNetPlugin(t)
+	setInstances(t, `[{"id":"sink","name":"Sink","plugin":"rp-net","enabled":true,"global":true,"config":{"url":"`+server.URL+`/report"}}]`)
+	previous := common.GetDiskCacheConfig()
+	common.SetDiskCacheConfig(common.DiskCacheConfig{Enabled: true, ThresholdMB: 0, MaxSizeMB: 16, Path: t.TempDir()})
+	t.Cleanup(func() { common.SetDiskCacheConfig(previous) })
+	const body = `{"image":"data:image/png;base64,iVBORw0KGgo="}`
+	for _, scenario := range []string{"complete", "short read", "open error", "read panic", "over budget"} {
+		t.Run(scenario, func(t *testing.T) {
+			queue := newReportQueue(1, maxQueuedReportBytes, 0)
+			if scenario == "over budget" {
+				queue.maxBytes = int64(len(body))
+			}
+			previousQueue := reports
+			reports = queue
+			t.Cleanup(func() { reports = previousQueue })
+			before := common.GetDiskCacheStats()
+			availableBytes := before.DiskCacheMaxBytes - before.CurrentDiskUsageBytes
+			c, recorder := reportContext(t, body, time.Now())
+			storage, err := common.GetBodyStorage(c)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
+			require.True(t, storage.IsDisk())
+			disk := &reportDiskBody{BodyStorage: storage}
+			if scenario == "open error" {
+				disk.openErr = assert.AnError
+			}
+			c.Set(common.KeyBodyStorage, disk)
+			plan := NewPlan()
+			c.Set(planContextKey, plan)
+			plan.capture(c, "default", "gpt", 0, nil)
+			c.JSON(http.StatusOK, gin.H{"ok": true})
+			Report(c, types.RelayFormatOpenAI, nil, nil, nil)
+			assert.Zero(t, disk.fullReads)
+			common.CleanupBodyStorage(c)
+			wantFiles, wantBytes := before.ActiveDiskFiles, before.CurrentDiskUsageBytes
+			if disk.reader != nil {
+				wantFiles++
+				wantBytes += int64(len(body))
+			}
+			queued := common.GetDiskCacheStats()
+			assert.Equal(t, wantFiles, queued.ActiveDiskFiles)
+			assert.Equal(t, wantBytes, queued.CurrentDiskUsageBytes)
+			assert.Equal(t, disk.reader == nil, common.IsDiskCacheAvailable(availableBytes))
+			if scenario == "over budget" {
+				assert.Nil(t, disk.reader)
+				assert.Empty(t, queue.jobs)
+				assert.Zero(t, queue.bytes.Load())
+				return
+			}
+			require.Len(t, queue.jobs, 1)
+			assert.EqualValues(t, len(body)+recorder.Body.Len(), queue.bytes.Load())
+			if scenario != "open error" {
+				require.NotNil(t, disk.reader)
+				assert.Zero(t, disk.reader.read)
+				assert.Zero(t, disk.reader.closes)
+				disk.reader.panicOnRead = scenario == "read panic"
+				if scenario == "short read" {
+					_, err = io.CopyN(io.Discard, disk.reader.ReadCloser, 1)
+					require.NoError(t, err)
+				}
+			}
+			close(queue.jobs)
+			queue.work()
+			assert.Zero(t, queue.bytes.Load())
+			after := common.GetDiskCacheStats()
+			assert.Equal(t, before.ActiveDiskFiles, after.ActiveDiskFiles)
+			assert.Equal(t, before.CurrentDiskUsageBytes, after.CurrentDiskUsageBytes)
+			assert.True(t, common.IsDiskCacheAvailable(availableBytes))
+			files, _, err := common.GetDiskCacheInfo()
+			require.NoError(t, err)
+			assert.Zero(t, files)
+			if disk.reader != nil {
+				assert.Equal(t, 1, disk.reader.closes)
+			}
+			if scenario == "read panic" {
+				assert.Empty(t, received)
+				return
+			}
+			record := gjson.Get(receive(t, received).Body, "record")
+			assert.Equal(t, "req-1", record.Get("requestId").String())
+			want := `{"body":null}`
+			if scenario == "complete" {
+				assert.Equal(t, len(body), disk.reader.read)
+				want = `{"body":{"image":"[media:0]"},"media":[{"index":0,"path":"/image","mimeType":"image/png","bytes":8}]}`
+			}
+			assert.JSONEq(t, want, record.Get("request").Raw)
+		})
+	}
+}
+
 // A full queue drops a finished request instead of blocking the request.
 func TestReportQueueDropsWhenFull(t *testing.T) {
 	queue := newReportQueue(1, 100, 0)
@@ -1009,7 +1162,10 @@ func TestReportQueueDropsWhenFull(t *testing.T) {
 	assert.False(t, queue.admit(1), "every record slot is taken")
 	// A job admitted while another took the last slot is dropped too.
 	queue.bytes.Add(5)
-	queue.push(&reportJob{size: 5})
+	reader := &countedReportReader{ReadCloser: io.NopCloser(strings.NewReader("12345"))}
+	queue.push(&reportJob{size: 5, bodyReader: reader})
+	assert.Equal(t, 1, reader.closes)
+	assert.Zero(t, reader.read)
 	assert.Len(t, queue.jobs, 1)
 	assert.Equal(t, int64(60), queue.bytes.Load())
 

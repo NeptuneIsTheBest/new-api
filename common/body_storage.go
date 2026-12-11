@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,8 +30,9 @@ type BodyStorage interface {
 	// stored payload. Each call returns a reader with its own cursor, so
 	// callers (e.g. http.Request.GetBody) can replay the body concurrently
 	// with, or after, other readers without sharing seek state. Closing the
-	// returned reader releases only that reader, never the storage itself;
-	// after the storage has been closed, NewReader returns ErrStorageClosed.
+	// returned reader releases only that reader. Readers opened before Close
+	// remain usable, and subsequent NewReader calls return ErrStorageClosed.
+	// Each disk reader must be closed to release the file's cache quota.
 	NewReader() (io.ReadCloser, error)
 }
 
@@ -146,7 +149,7 @@ type diskStorage struct {
 	file     *os.File
 	filePath string
 	size     int64
-	closed   int32
+	handles  int // The primary file and its independent readers, guarded by mu.
 	mu       sync.Mutex
 }
 
@@ -179,6 +182,7 @@ func newDiskStorage(data []byte, cachePath string) (*diskStorage, error) {
 		file:     file,
 		filePath: filePath,
 		size:     size,
+		handles:  1,
 	}, nil
 }
 
@@ -264,6 +268,7 @@ func newDiskStorageFromReader(reader io.Reader, maxBytes int64) (BodyStorage, er
 		file:     file,
 		filePath: filePath,
 		size:     written,
+		handles:  1,
 	}
 	file = nil // Ownership transfers to storage only after a successful read.
 	return storage, nil
@@ -272,7 +277,7 @@ func newDiskStorageFromReader(reader io.Reader, maxBytes int64) (BodyStorage, er
 func (d *diskStorage) Read(p []byte) (n int, err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if atomic.LoadInt32(&d.closed) == 1 {
+	if d.file == nil {
 		return 0, ErrStorageClosed
 	}
 	return d.file.Read(p)
@@ -281,7 +286,7 @@ func (d *diskStorage) Read(p []byte) (n int, err error) {
 func (d *diskStorage) Seek(offset int64, whence int) (int64, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if atomic.LoadInt32(&d.closed) == 1 {
+	if d.file == nil {
 		return 0, ErrStorageClosed
 	}
 	return d.file.Seek(offset, whence)
@@ -290,19 +295,27 @@ func (d *diskStorage) Seek(offset int64, whence int) (int64, error) {
 func (d *diskStorage) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if atomic.CompareAndSwapInt32(&d.closed, 0, 1) {
+	if d.file != nil {
 		d.file.Close()
+		d.file = nil
 		os.Remove(d.filePath)
-		DecrementDiskFiles(d.size)
+		d.releaseHandleLocked()
 	}
 	return nil
+}
+
+func (d *diskStorage) releaseHandleLocked() {
+	d.handles--
+	if d.handles == 0 {
+		DecrementDiskFiles(d.size)
+	}
 }
 
 func (d *diskStorage) Bytes() ([]byte, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if atomic.LoadInt32(&d.closed) == 1 {
+	if d.file == nil {
 		return nil, ErrStorageClosed
 	}
 
@@ -335,19 +348,42 @@ func (d *diskStorage) Bytes() ([]byte, error) {
 func (d *diskStorage) NewReader() (io.ReadCloser, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if atomic.LoadInt32(&d.closed) == 1 {
+	if d.file == nil {
 		return nil, ErrStorageClosed
 	}
-	// A separate file descriptor over the same cache file: an independent
-	// cursor at zero copy cost. Closing the returned reader closes only that
-	// descriptor; the storage keeps owning the primary descriptor and the
-	// file's lifetime. Readers opened before Close stay usable even after the
-	// file is unlinked, as the descriptor keeps the inode alive.
-	file, err := os.Open(d.filePath)
+	// Each descriptor has an independent cursor and keeps the file on disk
+	// even after the request removes the cache path.
+	var file *os.File
+	var err error
+	if runtime.GOOS == "windows" {
+		// Root-relative opens on Windows share delete access, so Close can
+		// remove the cache file while a queued report still owns its handle.
+		file, err = os.OpenInRoot(filepath.Dir(d.filePath), filepath.Base(d.filePath))
+	} else {
+		file, err = os.Open(d.filePath)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to open body cache file for replay: %w", err)
 	}
-	return file, nil
+	d.handles++
+	return &diskStorageReader{File: file, storage: d}, nil
+}
+
+type diskStorageReader struct {
+	*os.File
+	storage *diskStorage
+	closed  bool // Guarded by storage.mu.
+}
+
+func (r *diskStorageReader) Close() error {
+	r.storage.mu.Lock()
+	defer r.storage.mu.Unlock()
+	err := r.File.Close()
+	if !r.closed {
+		r.closed = true
+		r.storage.releaseHandleLocked()
+	}
+	return err
 }
 
 func (d *diskStorage) Size() int64 {

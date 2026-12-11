@@ -163,26 +163,35 @@ func TestCreateBodyStorageFromReader(t *testing.T) {
 			require.NoError(t, err)
 			replay, err := storage.NewReader()
 			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, replay.Close()) })
+			defer replay.Close()
 			_, err = storage.Seek(storage.Size(), io.SeekStart)
 			require.NoError(t, err)
 			replayed, err := io.ReadAll(replay)
 			require.NoError(t, err)
 			assert.Equal(t, data, replayed, "replay must have its own cursor")
+			retained, err := storage.NewReader()
+			require.NoError(t, err)
+			defer retained.Close()
+			require.NoError(t, replay.Close())
+			_ = replay.Close()
+			assert.Equal(t, wantStats, GetDiskCacheStats())
 			require.NoError(t, storage.Close())
 			require.NoError(t, storage.Close())
 			_, err = storage.NewReader()
 			require.ErrorIs(t, err, ErrStorageClosed)
 
-			wantStats.ActiveDiskFiles = before.ActiveDiskFiles
-			wantStats.CurrentDiskUsageBytes = before.CurrentDiskUsageBytes
 			wantStats.ActiveMemoryBuffers = before.ActiveMemoryBuffers
 			wantStats.CurrentMemoryUsageBytes = before.CurrentMemoryUsageBytes
-			assert.Equal(t, wantStats, GetDiskCacheStats())
+			assert.Equal(t, wantStats, GetDiskCacheStats(), "an open disk reader retains the file's quota")
 			count, size, err := GetDiskCacheInfo()
 			require.NoError(t, err)
 			assert.Equal(t, initialDiskFiles, count)
 			assert.Equal(t, initialDiskBytes, size)
+
+			require.NoError(t, retained.Close())
+			wantStats.ActiveDiskFiles = before.ActiveDiskFiles
+			wantStats.CurrentDiskUsageBytes = before.CurrentDiskUsageBytes
+			assert.Equal(t, wantStats, GetDiskCacheStats())
 		})
 	}
 }
