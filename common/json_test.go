@@ -71,9 +71,37 @@ func TestReadJSONTopLevelStringsValidatesWholeDocument(t *testing.T) {
 	}
 	readErr := errors.New("cache read failed")
 	for _, prefix := range []string{`{"model":"`, `{"ignored":123`, `{"model":"m"}`} {
-		_, err := ReadJSONTopLevelStrings(io.MultiReader(strings.NewReader(prefix), iotest.ErrReader(readErr)), "model")
-		require.ErrorIs(t, err, readErr)
+		for _, reader := range []io.Reader{
+			io.MultiReader(strings.NewReader(prefix), iotest.ErrReader(readErr)),
+			iotest.DataErrReader(io.MultiReader(strings.NewReader(prefix), iotest.ErrReader(readErr))),
+		} {
+			_, err := ReadJSONTopLevelStrings(reader, "model")
+			require.ErrorIs(t, err, readErr)
+		}
 	}
+}
+
+func TestReadJSONTopLevelStringsStringBoundaries(t *testing.T) {
+	// A quote, escape or control byte anywhere in a word must stop the scan.
+	for offset := range 8 {
+		prefix := `{"ignored":"` + strings.Repeat("a", 8+offset)
+		for _, invalid := range []string{"\x00", "\x1f", `"`, `\q`} {
+			body := prefix + invalid + `more text","model":"m"}`
+			_, err := ReadJSONTopLevelStrings(strings.NewReader(body), "model")
+			require.ErrorIs(t, err, ErrInvalidJSON, "offset %d, invalid %q", offset, invalid)
+		}
+	}
+
+	reader := io.MultiReader(
+		strings.NewReader(`{"ignored":"一段文本\`),
+		strings.NewReader(`"more text","mo\u00`),
+		strings.NewReader(`64el":"long-name-\u0`),
+		strings.NewReader(`031","group":"g"}`),
+	)
+	fields, err := ReadJSONTopLevelStrings(reader, "model", "group")
+	require.NoError(t, err)
+	assert.Equal(t, "long-name-1", fields["model"].Value)
+	assert.Equal(t, "g", fields["group"].Value)
 }
 
 func TestJsonRawMessageToString(t *testing.T) {

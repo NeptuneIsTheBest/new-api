@@ -1240,6 +1240,7 @@ type Input struct {
 	Arguments json.RawMessage `json:"arguments,omitempty"`
 	ToolInput json.RawMessage `json:"input,omitempty"`
 	Output    json.RawMessage `json:"output,omitempty"`
+	Tools     json.RawMessage `json:"tools,omitempty"`
 }
 
 type MediaInput struct {
@@ -1256,6 +1257,7 @@ type MediaInput struct {
 //   - input can be an array of objects with a `type` field
 //     supported types: input_text, output_text, input_image, input_file
 //   - tool-call items contribute their name, arguments or input, and output as input_text
+//   - tool search results contribute their tool definitions as raw JSON text
 func (r *OpenAIResponsesRequest) ParseInput() []MediaInput {
 	return r.parseInput(kitutil.Unmarshal)
 }
@@ -1280,6 +1282,10 @@ func (r *OpenAIResponsesRequest) parseInput(unmarshal func([]byte, any) error) [
 				content = input.ToolInput
 			case "function_call_output", "custom_tool_call_output", "local_shell_call_output":
 				content = input.Output
+			case "tool_search_output":
+				if kitutil.GetJsonType(input.Tools) == "array" {
+					mediaInputs = append(mediaInputs, MediaInput{Type: "input_text", Text: string(input.Tools)})
+				}
 			}
 			if input.Name != "" {
 				mediaInputs = append(mediaInputs, MediaInput{Type: "input_text", Text: input.Name})

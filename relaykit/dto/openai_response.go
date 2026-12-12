@@ -1,6 +1,7 @@
 package dto
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -601,9 +602,15 @@ const (
 )
 
 const (
-	ResponsesOutputTypeItemAdded = "response.output_item.added"
-	ResponsesOutputTypeItemDone  = "response.output_item.done"
+	ResponsesOutputTypeItemAdded   = "response.output_item.added"
+	ResponsesOutputTypeItemDone    = "response.output_item.done"
+	ResponsesShellOutputDeltaEvent = "response.shell_call_output_content.delta"
 )
+
+type ResponsesShellOutputDelta struct {
+	Stdout *string `json:"stdout,omitempty"`
+	Stderr *string `json:"stderr,omitempty"`
+}
 
 // ResponsesStreamResponse 用于处理 /v1/responses 流式响应
 type ResponsesStreamResponse struct {
@@ -631,6 +638,75 @@ type ResponsesStreamResponse struct {
 	SummaryIndex *int                           `json:"summary_index,omitempty"`
 	ItemID       string                         `json:"item_id,omitempty"`
 	Part         *ResponsesReasoningSummaryPart `json:"part,omitempty"`
+	// response.shell_call_output_content.delta
+	CommandIndex     *int                       `json:"command_index,omitempty"`
+	ShellOutputDelta *ResponsesShellOutputDelta `json:"-"`
+}
+
+// DecodeDelta resolves the delta after the event type is known, regardless of
+// field order. The decoded strings may borrow raw for the event's lifetime.
+func (r *ResponsesStreamResponse) DecodeDelta(raw json.RawMessage) error {
+	r.Delta = ""
+	r.ShellOutputDelta = nil
+	if len(raw) == 0 {
+		return nil
+	}
+	if r.Type == ResponsesShellOutputDeltaEvent && kitutil.GetJsonType(raw) == "object" {
+		return kitutil.UnmarshalNoCopy(raw, &r.ShellOutputDelta)
+	}
+	return kitutil.UnmarshalNoCopy(raw, &r.Delta)
+}
+
+type responsesNonNullDelta struct {
+	raw json.RawMessage
+}
+
+func (d *responsesNonNullDelta) UnmarshalJSON(data []byte) error {
+	if !bytes.Equal(data, []byte("null")) {
+		d.raw = append(d.raw[:0], data...)
+	}
+	return nil
+}
+
+// DecodeEventDelta restores string-field semantics for duplicate keys: null
+// leaves an earlier value intact. Only a trailing null requires a second pass.
+func (r *ResponsesStreamResponse) DecodeEventDelta(event []byte, raw json.RawMessage) error {
+	if !bytes.Equal(raw, []byte("null")) {
+		return r.DecodeDelta(raw)
+	}
+	var fields struct {
+		Delta responsesNonNullDelta `json:"delta"`
+	}
+	if err := kitutil.Unmarshal(event, &fields); err != nil {
+		return err
+	}
+	return r.DecodeDelta(fields.Delta.raw)
+}
+
+type responsesStreamFields ResponsesStreamResponse
+
+func (r *ResponsesStreamResponse) UnmarshalJSON(data []byte) error {
+	wire := struct {
+		*responsesStreamFields
+		Delta json.RawMessage `json:"delta"`
+	}{responsesStreamFields: (*responsesStreamFields)(r)}
+	if err := kitutil.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	return r.DecodeEventDelta(data, wire.Delta)
+}
+
+func (r ResponsesStreamResponse) MarshalJSON() ([]byte, error) {
+	if r.ShellOutputDelta == nil {
+		return kitutil.Marshal(responsesStreamFields(r))
+	}
+	if r.Type != ResponsesShellOutputDeltaEvent {
+		return nil, fmt.Errorf("unexpected shell output delta for %q", r.Type)
+	}
+	return kitutil.Marshal(struct {
+		responsesStreamFields
+		Delta *ResponsesShellOutputDelta `json:"delta"`
+	}{responsesStreamFields(r), r.ShellOutputDelta})
 }
 
 // GetOpenAIError 从动态错误类型中提取OpenAIError结构

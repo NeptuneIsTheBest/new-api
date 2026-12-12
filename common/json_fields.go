@@ -1,10 +1,10 @@
 package common
 
 import (
-	"bufio"
+	"encoding/binary"
 	"errors"
 	"io"
-	"strings"
+	"sync"
 )
 
 // ErrInvalidJSON indicates invalid syntax or more than one JSON document.
@@ -20,23 +20,44 @@ type JSONStringField struct {
 	IsNull   bool
 }
 
+// ReadBodyJSONTopLevelStrings scans immutable memory bodies in place and disk
+// bodies through an independent reader, leaving the storage cursor untouched.
+func ReadBodyJSONTopLevelStrings(storage BodyStorage, names ...string) (map[string]JSONStringField, error) {
+	if storage.IsDisk() {
+		reader, err := storage.NewReader()
+		if err != nil {
+			return nil, err
+		}
+		defer reader.Close()
+		return ReadJSONTopLevelStrings(reader, names...)
+	}
+	data, err := storage.Bytes()
+	if err != nil {
+		return nil, err
+	}
+	scanner := jsonFieldScanner{buf: data}
+	return scanner.topLevelStrings(names)
+}
+
 // ReadJSONTopLevelStrings validates one complete JSON document and extracts
 // selected string fields. Unlike Decoder.Decode or Token, it does not buffer
 // ignored values, including individual large strings and numbers. Memory is
 // bounded by the reader buffer, nesting depth and the selected string values.
 func ReadJSONTopLevelStrings(reader io.Reader, names ...string) (map[string]JSONStringField, error) {
-	scanner := jsonFieldScanner{
-		reader: bufio.NewReader(reader),
-		fields: make(map[string]JSONStringField, len(names)),
-	}
+	scanner := jsonFieldScanner{reader: reader}
+	return scanner.topLevelStrings(names)
+}
+
+func (s *jsonFieldScanner) topLevelStrings(names []string) (map[string]JSONStringField, error) {
+	s.fields = make(map[string]JSONStringField, len(names))
 	for _, name := range names {
-		scanner.fields[name] = JSONStringField{}
-		scanner.maxKeyLen = max(scanner.maxKeyLen, len(name))
+		s.fields[name] = JSONStringField{}
+		s.maxKeyLen = max(s.maxKeyLen, len(name))
 	}
-	if err := scanner.document(nil); err != nil {
+	if err := s.document(nil); err != nil {
 		return nil, err
 	}
-	return scanner.fields, nil
+	return s.fields, nil
 }
 
 // ReadJSONLastObjectBool reports whether the last memberKey in the last
@@ -44,7 +65,7 @@ func ReadJSONTopLevelStrings(reader io.Reader, names ...string) (map[string]JSON
 // after unescaping. Values outside the lookup are streamed past.
 func ReadJSONLastObjectBool(reader io.Reader, objectKey, memberKey string) (bool, error) {
 	scanner := jsonFieldScanner{
-		reader:    bufio.NewReader(reader),
+		reader:    reader,
 		maxKeyLen: max(len(objectKey), len(memberKey)),
 	}
 	if err := scanner.document([]string{objectKey, memberKey}); err != nil {
@@ -53,42 +74,90 @@ func ReadJSONLastObjectBool(reader io.Reader, objectKey, memberKey string) (bool
 	return scanner.lastBool, nil
 }
 
+type jsonFieldBuffer [32 << 10]byte
+
+var jsonFieldBuffers = sync.Pool{
+	New: func() any { return new(jsonFieldBuffer) },
+}
+
 type jsonFieldScanner struct {
-	reader    *bufio.Reader
+	buf       []byte
+	pos       int
+	reader    io.Reader
+	readErr   error
 	fields    map[string]JSONStringField
 	maxKeyLen int
 	lastBool  bool
 }
 
-func (s *jsonFieldScanner) document(boolPath []string) error {
-	if _, _, err := s.value(boolPath, false, 0); err != nil {
-		return err
+// refill is called only after consuming the current window. A reader may
+// return its final bytes and an error together; process the bytes first.
+func (s *jsonFieldScanner) refill() error {
+	if s.reader == nil {
+		return io.EOF
 	}
-	for {
-		b, err := s.reader.ReadByte()
-		if err == io.EOF {
+	if s.readErr != nil {
+		return s.readErr
+	}
+	s.pos = 0
+	for range 100 { // Same empty-read limit as bufio.Reader.
+		n, err := s.reader.Read(s.buf[:cap(s.buf)])
+		s.buf = s.buf[:n]
+		s.readErr = err
+		if n > 0 {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
-			return ErrInvalidJSON
+	}
+	return io.ErrNoProgress
+}
+
+func (s *jsonFieldScanner) document(boolPath []string) error {
+	if s.reader != nil {
+		// Unmarshal owns the decoded strings, so no result aliases this buffer.
+		buf := jsonFieldBuffers.Get().(*jsonFieldBuffer)
+		defer jsonFieldBuffers.Put(buf)
+		s.buf = buf[:0]
+	}
+	_, _, err := s.value(boolPath, false, 0)
+	if err == io.EOF {
+		return ErrInvalidJSON
+	}
+	if err != nil {
+		return err
+	}
+	_, err = s.next()
+	if err == io.EOF {
+		return nil
+	}
+	if err == nil {
+		return ErrInvalidJSON
+	}
+	return err
+}
+
+func (s *jsonFieldScanner) peek() (byte, error) {
+	if s.pos == len(s.buf) {
+		if err := s.refill(); err != nil {
+			return 0, err
 		}
 	}
+	return s.buf[s.pos], nil
 }
 
 func (s *jsonFieldScanner) next() (byte, error) {
 	for {
-		b, err := s.reader.ReadByte()
-		if err == io.EOF {
-			return 0, ErrInvalidJSON
+		for s.pos < len(s.buf) {
+			b := s.buf[s.pos]
+			s.pos++
+			if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+				return b, nil
+			}
 		}
-		if err != nil {
+		if err := s.refill(); err != nil {
 			return 0, err
-		}
-		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
-			return b, nil
 		}
 	}
 }
@@ -109,7 +178,7 @@ func (s *jsonFieldScanner) value(boolPath []string, capture bool, depth int) (st
 			return "", first, err
 		}
 		var value string
-		if err := UnmarshalJsonStr(raw, &value); err != nil {
+		if err := Unmarshal(raw, &value); err != nil {
 			return "", first, ErrInvalidJSON
 		}
 		return value, first, nil
@@ -131,13 +200,14 @@ func (s *jsonFieldScanner) value(boolPath []string, capture bool, depth int) (st
 			tail = "alse"
 		}
 		for i := range len(tail) {
-			b, err := s.reader.ReadByte()
-			if err != nil && err != io.EOF {
+			b, err := s.peek()
+			if err != nil {
 				return "", first, err
 			}
-			if err != nil || b != tail[i] {
+			if b != tail[i] {
 				return "", first, ErrInvalidJSON
 			}
+			s.pos++
 		}
 		return "", first, nil
 	default:
@@ -171,8 +241,8 @@ func (s *jsonFieldScanner) object(boolPath []string, depth int) error {
 			return err
 		}
 		var key string
-		if rawKey != "" {
-			if err := UnmarshalJsonStr(rawKey, &key); err != nil {
+		if rawKey != nil {
+			if err := Unmarshal(rawKey, &key); err != nil {
 				return ErrInvalidJSON
 			}
 		}
@@ -182,8 +252,8 @@ func (s *jsonFieldScanner) object(boolPath []string, depth int) error {
 			return ErrInvalidJSON
 		}
 		field, selected := stringFields[key]
-		selected = selected && rawKey != ""
-		matchBool := len(boolPath) > 0 && rawKey != "" && key == boolPath[0]
+		selected = selected && rawKey != nil
+		matchBool := len(boolPath) > 0 && rawKey != nil && key == boolPath[0]
 		var childPath []string
 		if matchBool {
 			// A later parent replaces the previous one even if empty or null.
@@ -223,7 +293,7 @@ func (s *jsonFieldScanner) array(depth int) error {
 	if err != nil || b == ']' {
 		return err
 	}
-	_ = s.reader.UnreadByte()
+	s.pos--
 	for {
 		if _, _, err := s.value(nil, false, depth); err != nil {
 			return err
@@ -238,28 +308,66 @@ func (s *jsonFieldScanner) array(depth int) error {
 	}
 }
 
+// jsonStringRun returns the length of the prefix without quotes, backslashes
+// or control bytes. Subtracting a threshold sets the high bit of a smaller
+// byte. XOR turns the two exact matches into zero-byte checks. A borrow can
+// flag another byte in the same word, so inspect the first flagged word below.
+func jsonStringRun(data []byte) int {
+	const ones uint64 = 0x0101010101010101
+	i := 0
+	for len(data)-i >= 8 {
+		word := binary.LittleEndian.Uint64(data[i:])
+		quote := word ^ ('"' * ones)
+		slash := word ^ ('\\' * ones)
+		control := (word - 0x20*ones) &^ word
+		special := control | (quote-ones)&^quote | (slash-ones)&^slash
+		if special&(0x80*ones) != 0 {
+			break
+		}
+		i += 8
+	}
+	for i < len(data) {
+		b := data[i]
+		if b == '"' || b == '\\' || b < 0x20 {
+			break
+		}
+		i++
+	}
+	return i
+}
+
 // stringValue starts after the opening quote. A zero limit skips, a negative
 // limit captures, and a positive limit drops keys too long to match a selector.
-func (s *jsonFieldScanner) stringValue(limit int) (string, error) {
-	var raw strings.Builder
-	collect := limit != 0
-	if collect {
-		raw.WriteByte('"')
-	}
+// The result may borrow the current window and must be decoded before refill.
+func (s *jsonFieldScanner) stringValue(limit int) ([]byte, error) {
+	var raw []byte
+	start := s.pos - 1
 	escaped, unicodeLeft := false, 0
 	for {
-		b, err := s.reader.ReadByte()
-		if err == io.EOF {
-			return "", ErrInvalidJSON
+		if !escaped && unicodeLeft == 0 {
+			s.pos += jsonStringRun(s.buf[s.pos:])
 		}
-		if err != nil {
-			return "", err
+		if s.pos == len(s.buf) {
+			part := s.buf[start:s.pos]
+			if limit > 0 && len(raw)+len(part) >= limit {
+				// The closing quote alone would exceed the limit.
+				limit, raw = 0, nil
+			}
+			if limit != 0 {
+				raw = append(raw, part...)
+			}
+			if err := s.refill(); err != nil {
+				return nil, err
+			}
+			start = 0
+			continue
 		}
-		end := false
+		b := s.buf[s.pos]
+		s.pos++
 		switch {
 		case unicodeLeft > 0:
 			if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F') {
-				return "", ErrInvalidJSON
+				return nil, ErrInvalidJSON
 			}
 			unicodeLeft--
 		case escaped:
@@ -268,26 +376,22 @@ func (s *jsonFieldScanner) stringValue(limit int) (string, error) {
 				unicodeLeft = 4
 			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
 			default:
-				return "", ErrInvalidJSON
+				return nil, ErrInvalidJSON
 			}
 			escaped = false
 		case b == '\\':
 			escaped = true
 		case b == '"':
-			end = true
-		case b < 0x20:
-			return "", ErrInvalidJSON
-		}
-		if collect {
-			if limit > 0 && raw.Len() == limit {
-				raw.Reset()
-				collect = false
-			} else {
-				raw.WriteByte(b)
+			part := s.buf[start:s.pos]
+			if limit == 0 || limit > 0 && len(raw)+len(part) > limit {
+				return nil, nil
 			}
-		}
-		if end {
-			return raw.String(), nil
+			if raw == nil {
+				return part, nil
+			}
+			return append(raw, part...), nil
+		default:
+			return nil, ErrInvalidJSON
 		}
 	}
 }
@@ -300,15 +404,17 @@ func (s *jsonFieldScanner) number(first byte) error {
 		state = first
 	}
 	for {
-		p, err := s.reader.Peek(1)
+		b, err := s.peek()
 		if err != nil && err != io.EOF {
 			return err
 		}
-		b := byte(0)
-		if err == nil {
-			b = p[0]
-		}
 		digit := b >= '0' && b <= '9'
+		if digit && (state == 'i' || state == 'f' || state == 'x') {
+			for s.pos < len(s.buf) && s.buf[s.pos] >= '0' && s.buf[s.pos] <= '9' {
+				s.pos++
+			}
+			continue
+		}
 		switch state {
 		case '-':
 			if !digit {
@@ -320,7 +426,6 @@ func (s *jsonFieldScanner) number(first byte) error {
 			}
 		case '0', 'i', 'f':
 			switch {
-			case digit && state != '0':
 			case b == '.' && state != 'f':
 				state = '.'
 			case b == 'e' || b == 'E':
@@ -347,10 +452,8 @@ func (s *jsonFieldScanner) number(first byte) error {
 			}
 			state = 'x'
 		case 'x':
-			if !digit {
-				return nil
-			}
+			return nil
 		}
-		_, _ = s.reader.ReadByte()
+		s.pos++
 	}
 }

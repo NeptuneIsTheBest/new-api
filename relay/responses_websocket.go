@@ -86,14 +86,64 @@ type responsesWSMessage struct {
 	kind        int
 	body        []byte
 	err         error
-	hasResponse bool // Set by the upstream router when response is an object.
+	event       *responsesWSUpstreamEvent // Flat deltas are decoded by the router.
+	hasResponse bool                      // Set by the upstream router when response is an object.
 	// Control replies preserve lane ordering without becoming usage events.
 	control bool
 }
 
+// Embed the fields without promoting UnmarshalJSON over the WebSocket
+// envelope. The worker resolves delta for both flat and nested events.
+type responsesWSStreamFields dto.ResponsesStreamResponse
+
 type responsesWSUpstreamEvent struct {
-	dto.ResponsesStreamResponse
-	StreamID string `json:"stream_id"`
+	responsesWSStreamFields
+	StreamID string            `json:"stream_id"`
+	RawDelta common.RawMessage `json:"delta"`
+}
+
+type responsesWSRouteEvent struct {
+	responsesWSErrorEvent
+	Response *struct {
+		ID string `json:"id"`
+	} `json:"response"`
+}
+
+// Even if a later duplicate is null, the router and worker must still validate
+// the earlier response. Detect it without decoding its tool schemas here.
+type responsesWSNestedResponse bool
+
+func (seen *responsesWSNestedResponse) UnmarshalJSON(data []byte) error {
+	if !bytes.Equal(data, []byte("null")) {
+		*seen = true
+	}
+	return nil
+}
+
+func (frame *responsesWSMessage) decodeRoute(eventType string) (responsesWSRouteEvent, error) {
+	if strings.HasPrefix(eventType, "response.") && strings.HasSuffix(eventType, ".delta") {
+		var delta struct {
+			responsesWSUpstreamEvent
+			ResponseID string `json:"response_id"`
+			// Validate the same envelope fields as the ordinary router.
+			Status      int                       `json:"status"`
+			EventID     string                    `json:"event_id"`
+			Error       *types.OpenAIError        `json:"error"`
+			HasResponse responsesWSNestedResponse `json:"response"`
+		}
+		if err := common.Unmarshal(frame.body, &delta); err == nil && delta.Type == eventType && !delta.HasResponse {
+			frame.event = &delta.responsesWSUpstreamEvent
+			var route responsesWSRouteEvent
+			route.Type = delta.Type
+			route.StreamID = delta.StreamID
+			route.ResponseID = delta.ResponseID
+			return route, nil
+		}
+	}
+	// A malformed payload can still have a valid route. Leave its error to the worker.
+	var route responsesWSRouteEvent
+	err := common.Unmarshal(frame.body, &route)
+	return route, err
 }
 
 // A full response can echo large tool schemas. Decode the fields used for
@@ -104,7 +154,7 @@ type responsesWSResponseEvent struct {
 	StreamID    string               `json:"stream_id"`
 	Code        string               `json:"code"`
 	Message     string               `json:"message"`
-	Delta       string               `json:"delta"`
+	Delta       common.RawMessage    `json:"delta"`
 	Item        *dto.ResponsesOutput `json:"item"`
 	OutputIndex *int                 `json:"output_index"`
 	Response    *struct {
@@ -138,12 +188,12 @@ func (wire *responsesWSResponseEvent) upstreamEvent() *responsesWSUpstreamEvent 
 	}
 	return &responsesWSUpstreamEvent{
 		StreamID: wire.StreamID,
-		ResponsesStreamResponse: dto.ResponsesStreamResponse{
+		RawDelta: wire.Delta,
+		responsesWSStreamFields: responsesWSStreamFields{
 			Type:        wire.Type,
 			Response:    response,
 			Code:        wire.Code,
 			Message:     wire.Message,
-			Delta:       wire.Delta,
 			Item:        wire.Item,
 			OutputIndex: wire.OutputIndex,
 		},
@@ -898,17 +948,20 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			continue
 		}
 		info.SetFirstResponseTime()
-		var event *responsesWSUpstreamEvent
+		event := incoming.event
 		var decodeErr error
 		if incoming.hasResponse {
 			var wire responsesWSResponseEvent
 			decodeErr = common.Unmarshal(incoming.body, &wire)
 			// Keep the terminal type even when a payload field fails to decode.
 			event = wire.upstreamEvent()
-		} else {
-			var direct responsesWSUpstreamEvent
-			decodeErr = common.Unmarshal(incoming.body, &direct)
-			event = &direct
+		} else if event == nil {
+			event = &responsesWSUpstreamEvent{}
+			decodeErr = common.Unmarshal(incoming.body, event)
+		}
+		streamResponse := (*dto.ResponsesStreamResponse)(&event.responsesWSStreamFields)
+		if decodeErr == nil {
+			decodeErr = streamResponse.DecodeEventDelta(incoming.body, event.RawDelta)
 		}
 		if decodeErr != nil {
 			info.StreamStatus.RecordError("invalid upstream websocket event")
@@ -971,7 +1024,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						}
 						info.StreamStatus.MarkFailed(code, rejection.Error.Type, rejection.Status)
 					}
-					accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
+					accumulator.Observe(streamResponse, incoming.body)
 					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 					state.terminal = terminalOf(incoming)
 					if ambiguous {
@@ -1005,7 +1058,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					responseID = event.Response.ID
 				}
 			}
-			accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
+			accumulator.Observe(streamResponse, incoming.body)
 		}
 		switch event.Type {
 		case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled":
@@ -1049,6 +1102,18 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	}
 }
 
+// Both cancel and interrupt can reject the target response without ending it.
+func isResponsesWSControlTargetError(upstreamErr *types.OpenAIError) bool {
+	if upstreamErr == nil || upstreamErr.Type != "invalid_request_error" {
+		return false
+	}
+	switch upstreamErr.Code {
+	case "response_not_found", "response_not_active", "response_already_completed":
+		return true
+	}
+	return false
+}
+
 // Each lane has one active generation, but a cancel can fail independently. Correlate
 // available IDs first; uncorrelated control/server errors require a bounded
 // connection close because continuing could leave the generation stuck forever.
@@ -1069,11 +1134,8 @@ func responsesWSErrorEndsRequest(event responsesWSErrorEvent, streamID, response
 		if event.ResponseID != "" && event.ResponseID == pending.ResponseID && event.ResponseID != responseID {
 			return false, false, true
 		}
-		if (event.StreamID == "" || event.StreamID == pending.StreamID) && event.Error != nil && event.Error.Type == "invalid_request_error" {
-			switch event.Error.Code {
-			case "response_not_found", "response_not_active", "response_already_completed":
-				return false, false, true
-			}
+		if (event.StreamID == "" || event.StreamID == pending.StreamID) && isResponsesWSControlTargetError(event.Error) {
+			return false, false, true
 		}
 	}
 	if event.StreamID != "" && event.StreamID != streamID || responseID != "" && event.ResponseID != "" && event.ResponseID != responseID {
@@ -1353,10 +1415,23 @@ func (s *responsesWSSession) controlOwner(streamID, responseID string) *response
 	return nil
 }
 
-// A missing previous response rejects response.create before upstream assigns
-// a response ID. Callers check explicit stream, response and control IDs first.
+// Named lanes echo stream_id on request errors. A rejected default create has
+// neither a stream nor a response ID. Callers check explicit IDs first.
 func (s *responsesWSSession) defaultCreateErrorOwnerLocked(upstreamErr *types.OpenAIError) *responsesWSCallState {
-	if upstreamErr == nil || upstreamErr.Code != "previous_response_not_found" {
+	if upstreamErr == nil || isResponsesWSControlTargetError(upstreamErr) {
+		return nil
+	}
+	if upstreamErr.Type != "invalid_request_error" && upstreamErr.Code != "previous_response_not_found" {
+		return nil
+	}
+	// Protocol and control rejections can also be untagged invalid_request_error events.
+	switch upstreamErr.Code {
+	case "websocket_connection_limit_reached", "websocket_stream_limit_reached", "invalid_stream_id",
+		"invalid_mode", "unsupported_event":
+		return nil
+	}
+	switch upstreamErr.Param {
+	case "stream_id", "response_id", "event_id", "mode":
 		return nil
 	}
 	stream := s.streams[""]
@@ -1373,14 +1448,9 @@ func (s *responsesWSSession) defaultCreateErrorOwnerLocked(upstreamErr *types.Op
 // routeTargetEvent assigns a frame before it can reach any usage accumulator.
 // It also marks terminal frames before delivery, so repeated frames or an EOF
 // cannot overtake the worker's settlement and client-facing terminal write.
-func (s *responsesWSSession) routeTargetEvent(frame *responsesWSMessage) (owner *responsesWSCallState, drop, fatal bool) {
-	var event struct {
-		responsesWSErrorEvent
-		Response *struct {
-			ID string `json:"id"`
-		} `json:"response"`
-	}
-	if common.Unmarshal(frame.body, &event) != nil {
+func (s *responsesWSSession) routeTargetEvent(frame *responsesWSMessage, eventType string) (owner *responsesWSCallState, drop, fatal bool) {
+	event, err := frame.decodeRoute(eventType)
+	if err != nil {
 		return nil, false, true
 	}
 	frame.hasResponse = event.Response != nil
@@ -1533,14 +1603,20 @@ func (s *responsesWSSession) startTargetReader(target *websocket.Conn) {
 				s.shutdown(code, "upstream connection closed")
 				return
 			}
-			if s.handleInterruptEvent(incoming) || s.handleSteeringEvent(incoming) {
+			eventType := ojson.GetBytesNoCopy(body, "type").Str
+			interruptAck := eventType == "response.interrupt.accepted" || eventType == "response.interrupt.failed"
+			if (interruptAck || eventType == "error") && s.handleInterruptEvent(incoming, interruptAck) {
 				continue
 			}
-			if !s.admitAutomaticResponse(body) {
+			if strings.HasPrefix(eventType, "response.steer.") {
+				s.handleSteeringEvent(incoming, eventType)
+				continue
+			}
+			if eventType == "response.created" && !s.admitAutomaticResponse(body) {
 				s.shutdown(websocket.CloseInternalServerErr, "unreserved upstream response")
 				return
 			}
-			state, drop, fatal := s.routeTargetEvent(&incoming)
+			state, drop, fatal := s.routeTargetEvent(&incoming, eventType)
 			if drop {
 				continue
 			}

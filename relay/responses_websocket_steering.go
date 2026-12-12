@@ -387,7 +387,11 @@ func (s *responsesWSSession) resumeSteeringCreate(streamID string, body []byte) 
 	}
 	toolResult := false
 	for _, input := range source.Get("input").Array() {
-		if slices.Contains([]string{"function_call_output", "custom_tool_call_output", "computer_call_output", "local_shell_call_output", "shell_call_output", "apply_patch_call_output", "mcp_approval_response"}, input.Get("type").String()) {
+		if slices.Contains([]string{
+			"function_call_output", "custom_tool_call_output", "computer_call_output",
+			"local_shell_call_output", "shell_call_output", "apply_patch_call_output",
+			"tool_search_output", "mcp_approval_response",
+		}, input.Get("type").String()) {
 			toolResult = true
 			break
 		}
@@ -468,11 +472,7 @@ func (s *responsesWSSession) removeSteerLocked(pending *responsesWSSteering, sub
 	s.steerBytes -= int64(len(submission.input))
 }
 
-func (s *responsesWSSession) handleSteeringEvent(incoming responsesWSMessage) bool {
-	eventType := gjson.GetBytes(incoming.body, "type").String()
-	if !strings.HasPrefix(eventType, "response.steer.") {
-		return false
-	}
+func (s *responsesWSSession) handleSteeringEvent(incoming responsesWSMessage, eventType string) {
 	s.steerMu.Lock()
 	defer s.steerMu.Unlock()
 	parentID := gjson.GetBytes(incoming.body, "steer.previous_response_id").String()
@@ -531,15 +531,11 @@ func (s *responsesWSSession) handleSteeringEvent(incoming responsesWSMessage) bo
 		<-stop.done
 	}
 	s.deliverControlReply(response, responsesWSControlReply{kind: incoming.kind, body: incoming.body})
-	return true
 }
 
 // response.created is the commit point. Wait for the parent to finish its
 // middleware and terminal write, then transfer the already reserved lane.
 func (s *responsesWSSession) admitAutomaticResponse(body []byte) bool {
-	if gjson.GetBytes(body, "type").String() != "response.created" {
-		return true
-	}
 	s.steerMu.Lock()
 	defer s.steerMu.Unlock()
 	parentID := gjson.GetBytes(body, "response.previous_response_id").String()

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -1012,6 +1013,65 @@ func TestOaiResponsesHandlersPreserveWireData(t *testing.T) {
 	}
 }
 
+func TestOaiResponsesHandlersOwnRetainedMetadata(t *testing.T) {
+	oldMode, oldTimeout := gin.Mode(), constant.StreamingTimeout
+	gin.SetMode(gin.TestMode)
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		gin.SetMode(oldMode)
+		constant.StreamingTimeout = oldTimeout
+	})
+	const toolName = "responses_owned_tool"
+	operation_setting.SetToolPriceForTest(toolName, 1)
+	t.Cleanup(func() { operation_setting.DeleteToolPriceForTest(toolName) })
+
+	const body = `{"model":"returned-model","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},` +
+		`"output":[{"type":"function_call","name":"responses_owned_tool","arguments":"{}"}],` +
+		`"usage":{"input_tokens":5,"usage_source":"upstream-source","billing_usage":{"source":"oai_responses","openai_usage":{"input_tokens":5}}}}`
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			// The vendor reader receives the same buffer the handler decoded.
+			var wire []byte
+			info := &relaycommon.RelayInfo{
+				DisablePing: true,
+				VendorToolUsage: func(raw []byte) map[string]int {
+					wire = raw
+					return nil
+				},
+			}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			payload, handle := body, OaiResponsesHandler
+			if stream {
+				payload = `data: {"type":"response.incomplete","response":` + body + "}\n\ndata: [DONE]\n\n"
+				handle = OaiResponsesStreamHandler
+			}
+			usage, apiErr := handle(c, info, &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(payload)),
+			})
+			require.Nil(t, apiErr)
+			require.NotNil(t, info.ResponseModel)
+			require.NotNil(t, usage)
+			require.NotNil(t, usage.BillingUsage)
+			retained := []string{info.ResponseModel.ReturnedModel, usage.UsageSource, usage.BillingUsage.Source}
+			if stream {
+				retained = append(retained, info.StreamStatus.OutcomeSnapshot().IncompleteReason)
+			} else {
+				tools := info.ResponsesUsageInfo.BuiltInTools
+				require.Contains(t, tools, toolName)
+				retained = append(retained, tools[toolName].ToolName)
+			}
+			for _, value := range retained {
+				require.NotEmpty(t, value)
+				offset := bytes.Index(wire, []byte(value))
+				require.NotEqual(t, -1, offset)
+				assert.NotSame(t, &wire[offset], unsafe.StringData(value), "%q retains the response buffer", value)
+			}
+		})
+	}
+}
+
 func TestOaiResponsesStreamHandlerAccountingFields(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
@@ -1068,11 +1128,12 @@ func TestOaiResponsesStreamHandlerAccountingFields(t *testing.T) {
 
 func TestOaiResponsesHandlersRejectInvalidJSON(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		body string
+		name  string
+		body  string
+		field string
 	}{
-		{"syntax error in skipped tools", `{"tools":[{"parameters":{"type":}}]}`},
-		{"invalid usage type", `{"usage":{"input_tokens":"invalid"}}`},
+		{"syntax error in skipped tools", `{"tools":[{"parameters":{"type":}}]}`, ""},
+		{"invalid usage type", `{"usage":{"input_tokens":"invalid"}}`, "usage.input_tokens"},
 	} {
 		for _, mode := range []string{"json", "stream"} {
 			t.Run(tc.name+"/"+mode, func(t *testing.T) {
@@ -1088,12 +1149,19 @@ func TestOaiResponsesHandlersRejectInvalidJSON(t *testing.T) {
 					require.NotNil(t, usage)
 					assert.Zero(t, usage.TotalTokens)
 					assert.Equal(t, 1, info.StreamStatus.TotalErrorCount())
+					if tc.field != "" {
+						require.Len(t, info.StreamStatus.Errors, 1)
+						assert.Contains(t, info.StreamStatus.Errors[0].Message, "response."+tc.field)
+					}
 					return
 				}
 				require.NotNil(t, apiErr)
 				assert.Nil(t, usage)
 				assert.Equal(t, types.ErrorCodeBadResponseBody, apiErr.GetErrorCode())
 				assert.Equal(t, http.StatusInternalServerError, apiErr.StatusCode)
+				if tc.field != "" {
+					assert.Contains(t, apiErr.Error(), tc.field)
+				}
 			})
 		}
 	}

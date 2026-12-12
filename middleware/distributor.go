@@ -289,12 +289,7 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 	if err != nil {
 		return nil, err
 	}
-	reader, err := storage.NewReader()
-	if err != nil {
-		return nil, err
-	}
-	defer reader.Close()
-	fields, err := common.ReadJSONTopLevelStrings(reader, "model", "group")
+	fields, err := common.ReadBodyJSONTopLevelStrings(storage, "model", "group")
 	if err != nil {
 		return nil, err
 	}
@@ -321,6 +316,7 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 
 func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 	var modelRequest ModelRequest
+	var parsedJSON *ModelRequest
 	shouldSelectChannel := true
 	var err error
 	if modelName := c.GetString("resolved_task_model"); modelName != "" {
@@ -410,6 +406,9 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 			return nil, false, err
 		}
 		modelRequest.Model = req.Model
+		if strings.HasPrefix(c.Request.Header.Get("Content-Type"), gin.MIMEJSON) {
+			parsedJSON = req
+		}
 	}
 	if strings.HasPrefix(c.Request.URL.Path, "/v1/realtime") {
 		//wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview-2024-10-01
@@ -450,9 +449,10 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 
 			modelRequest.Model = common.GetStringIfEmpty(modelRequest.Model, "tts-1")
 		} else if strings.HasPrefix(c.Request.URL.Path, "/v1/audio/translations") {
-			// 先尝试从请求读取
-			if req, err := getModelFromRequest(c); err == nil && req.Model != "" {
-				modelRequest.Model = req.Model
+			if parsedJSON == nil {
+				if req, err := getModelFromRequest(c); err == nil && req.Model != "" {
+					modelRequest.Model = req.Model
+				}
 			}
 			modelRequest.Model = common.GetStringIfEmpty(modelRequest.Model, "whisper-1")
 			relayMode = relayconstant.RelayModeAudioTranslation
@@ -467,13 +467,14 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		c.Set("relay_mode", relayMode)
 	}
 	if strings.HasPrefix(c.Request.URL.Path, "/pg/chat/completions") {
-		// playground chat completions
-		req, err := getModelFromRequest(c)
-		if err != nil {
-			return nil, false, err
+		req := parsedJSON
+		if req == nil {
+			req, err = getModelFromRequest(c)
+			if err != nil {
+				return nil, false, err
+			}
 		}
-		modelRequest.Model = req.Model
-		modelRequest.Group = req.Group
+		modelRequest = *req
 		common.SetContextKey(c, constant.ContextKeyTokenGroup, modelRequest.Group)
 	}
 

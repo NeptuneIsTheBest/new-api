@@ -1,9 +1,12 @@
 package openai
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -18,52 +21,103 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// responsesRelayResponse decodes only the fields used by the relay. The full
-// response, including tool declarations, is forwarded from the original bytes.
+// Usage and errors outlive the response. Own their strings and map keys,
+// including those nested in provider metadata.
+type responsesRelayUsage dto.Usage
+
+func (u *responsesRelayUsage) UnmarshalJSON(data []byte) error {
+	return decodeResponseField(data, "usage", (*dto.Usage)(u))
+}
+
+type responsesRelayError struct {
+	value any
+}
+
+func (e *responsesRelayError) UnmarshalJSON(data []byte) error {
+	return decodeResponseField(data, "error", &e.value)
+}
+
+func decodeResponseField(data []byte, name string, dst any) error {
+	err := common.Unmarshal(data, dst)
+	// A nested decoder sees only the field value. Restore its enclosing path.
+	if mismatch, ok := err.(*json.UnmarshalTypeError); ok {
+		mismatch.Struct = "responsesRelayResponse"
+		if mismatch.Field != "" {
+			name += "." + mismatch.Field
+		}
+		mismatch.Field = name
+	}
+	return err
+}
+
+// Output and status borrow the immutable response bytes during forwarding
+// and accounting. Tool declarations are forwarded without decoding them.
 type responsesRelayResponse struct {
 	CreatedAt         dto.IntValue           `json:"created_at"`
 	Status            common.RawMessage      `json:"status"`
-	Error             any                    `json:"error"`
+	Error             responsesRelayError    `json:"error"`
 	IncompleteDetails *dto.IncompleteDetails `json:"incomplete_details"`
 	Model             string                 `json:"model"`
 	Output            []dto.ResponsesOutput  `json:"output"`
-	Usage             *dto.Usage             `json:"usage"`
+	Usage             *responsesRelayUsage   `json:"usage"`
 }
 
 type responsesRelayStreamEvent struct {
 	Type        string                  `json:"type"`
 	Response    *responsesRelayResponse `json:"response"`
 	Code        string                  `json:"code"`
-	Delta       string                  `json:"delta"`
+	Delta       common.RawMessage       `json:"delta"`
 	Item        *dto.ResponsesOutput    `json:"item"`
 	OutputIndex *int                    `json:"output_index"`
+}
+
+func (r *responsesRelayResponse) toDTO() *dto.OpenAIResponsesResponse {
+	if r == nil {
+		return nil
+	}
+	// RelayInfo and StreamStatus retain these strings after the handler returns.
+	if details := r.IncompleteDetails; details != nil {
+		details.Reason = strings.Clone(details.Reason)
+	}
+	return &dto.OpenAIResponsesResponse{
+		CreatedAt:         r.CreatedAt,
+		Status:            r.Status,
+		Error:             r.Error.value,
+		IncompleteDetails: r.IncompleteDetails,
+		Model:             strings.Clone(r.Model),
+		Output:            r.Output,
+		Usage:             (*dto.Usage)(r.Usage),
+	}
 }
 
 func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
 
-	// read response body
-	var responsesResponse responsesRelayResponse
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
-	err = common.Unmarshal(responseBody, &responsesResponse)
-	if err != nil {
+	var decoded responsesRelayResponse
+	if err := common.UnmarshalNoCopy(responseBody, &decoded); err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
-	if oaiError := dto.GetOpenAIError(responsesResponse.Error); oaiError != nil && oaiError.Type != "" {
+	response := decoded.toDTO()
+	if oaiError := response.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
 
-	info.ObserveResponseModel(responsesResponse.Model)
-	responseBody = rewriteSGLangResponsesCreatedAt(info, responseBody, "created_at", responsesResponse.CreatedAt)
+	info.ObserveResponseModel(response.Model)
+	if info.GetChannelType() == constant.ChannelTypeSGLang &&
+		needsSGLangCreatedAtRewrite(ojson.GetBytesNoCopy(responseBody, "created_at"), response.CreatedAt) {
+		if patched, err := ojson.SetBytes(responseBody, "created_at", int(response.CreatedAt)); err == nil {
+			responseBody = patched
+		}
+	}
 
-	// 写入新的 response body
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
 	accumulator := service.NewResponsesUsageAccumulator(info)
-	return accumulator.BufferedResponse(&dto.OpenAIResponsesResponse{Output: responsesResponse.Output, Usage: responsesResponse.Usage, Status: responsesResponse.Status}, responseBody), nil
+	return accumulator.BufferedResponse(response, responseBody), nil
 }
 
 func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
@@ -75,44 +129,46 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	defer service.CloseResponseBodyGracefully(resp)
 
 	accumulator := service.NewResponsesUsageAccumulator(info)
+	isSGLang := info.GetChannelType() == constant.ChannelTypeSGLang
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-
-		// 检查当前数据是否包含 completed 状态和 usage 信息
+		raw := common.StringToByteSlice(data)
 		var event responsesRelayStreamEvent
-		if err := common.UnmarshalJsonStr(data, &event); err != nil {
+		err := common.UnmarshalNoCopy(raw, &event)
+		streamResponse := dto.ResponsesStreamResponse{
+			Type:        event.Type,
+			Code:        strings.Clone(event.Code),
+			Item:        event.Item,
+			OutputIndex: event.OutputIndex,
+		}
+		if err == nil {
+			err = streamResponse.DecodeEventDelta(raw, event.Delta)
+		}
+		if err != nil {
+			if mismatch, ok := err.(*json.UnmarshalTypeError); ok && mismatch.Struct == "responsesRelayResponse" {
+				mismatch.Struct = "responsesRelayStreamEvent"
+				mismatch.Field = "response." + mismatch.Field
+			}
 			logger.LogError(c, common.LogText("failed to unmarshal stream response: %s", err.Error()))
 			sr.Error(err)
 			return
 		}
-		streamResponse := dto.ResponsesStreamResponse{
-			Type:        event.Type,
-			Code:        event.Code,
-			Delta:       event.Delta,
-			Item:        event.Item,
-			OutputIndex: event.OutputIndex,
-		}
-		if event.Response != nil {
-			streamResponse.Response = &dto.OpenAIResponsesResponse{
-				CreatedAt:         event.Response.CreatedAt,
-				Status:            event.Response.Status,
-				Error:             event.Response.Error,
-				IncompleteDetails: event.Response.IncompleteDetails,
-				Model:             event.Response.Model,
-				Output:            event.Response.Output,
-				Usage:             event.Response.Usage,
+		response := event.Response.toDTO()
+		if isSGLang && response != nil && needsSGLangCreatedAtRewrite(ojson.Get(data, "response.created_at"), response.CreatedAt) {
+			if patched, err := ojson.Set(data, "response.created_at", int(response.CreatedAt)); err == nil {
+				data = patched
+				raw = common.StringToByteSlice(data)
 			}
 		}
-		if streamResponse.Response != nil && info.GetChannelType() == constant.ChannelTypeSGLang {
-			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
-		}
-		accumulator.Observe(&streamResponse, common.StringToByteSlice(data))
+
+		streamResponse.Response = response
+		accumulator.Observe(&streamResponse, raw)
 		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
 			sr.Stop(err)
 			return
 		}
-		if (streamResponse.Type == "response.completed" || streamResponse.Type == "response.done") &&
-			streamResponse.Response != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
+		if (event.Type == "response.completed" || event.Type == "response.done") &&
+			response != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
 			sr.Done()
 		}
 	})
@@ -122,16 +178,6 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	return accumulator.Finish(), nil
 }
 
-func rewriteSGLangResponsesCreatedAt(info *relaycommon.RelayInfo, payload []byte, path string, createdAt dto.IntValue) []byte {
-	if info.GetChannelType() != constant.ChannelTypeSGLang {
-		return payload
-	}
-	if !ojson.GetBytes(payload, path).Exists() {
-		return payload
-	}
-	patched, err := ojson.SetBytes(payload, path, int(createdAt))
-	if err != nil {
-		return payload
-	}
-	return patched
+func needsSGLangCreatedAtRewrite(field ojson.Result, createdAt dto.IntValue) bool {
+	return field.Exists() && field.Raw != strconv.Itoa(int(createdAt))
 }

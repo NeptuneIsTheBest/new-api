@@ -141,6 +141,46 @@ func TestJSONModelRoutingUsesReadersForDiskBodies(t *testing.T) {
 	}
 }
 
+func TestGetModelRequestReadsJSONOnce(t *testing.T) {
+	previous := common.GetDiskCacheConfig()
+	t.Cleanup(func() { common.SetDiskCacheConfig(previous) })
+	for _, tc := range []struct {
+		name, path, body string
+		disk             bool
+		want             ModelRequest
+	}{
+		{"playground", "/pg/chat/completions", `{"model":"m","group":"a","group":"b"}`, true, ModelRequest{Model: "m", Group: "a"}},
+		{"translation", "/v1/audio/translations", `{"model":"translate","group":"g"}`, false, ModelRequest{Model: "translate"}},
+		{"default translation", "/v1/audio/translations", `{"model":null}`, true, ModelRequest{Model: "whisper-1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			common.SetDiskCacheConfig(common.DiskCacheConfig{Enabled: tc.disk, ThresholdMB: 0, MaxSizeMB: 8, Path: t.TempDir()})
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			c.Request.Header.Set("Content-Type", "application/json; charset=utf-8")
+			storage, err := common.GetBodyStorage(c)
+			require.NoError(t, err)
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			require.Equal(t, tc.disk, storage.IsDisk())
+			body := &countedTaskBody{BodyStorage: storage}
+			c.Set(common.KeyBodyStorage, body)
+
+			request, selectChannel, err := getModelRequest(c)
+			require.NoError(t, err)
+			assert.True(t, selectChannel)
+			assert.Equal(t, &tc.want, request)
+			assert.Equal(t, tc.want.Group, common.GetContextKeyString(c, constant.ContextKeyTokenGroup))
+			if tc.disk {
+				assert.Equal(t, 1, body.readerOpens)
+				assert.Zero(t, body.fullReads)
+			} else {
+				assert.Equal(t, 1, body.fullReads)
+				assert.Zero(t, body.readerOpens)
+			}
+		})
+	}
+}
+
 func TestChannelMatchesExpectedTaskPluginUsesGenericChannelSetting(t *testing.T) {
 	channel := &model.Channel{Type: constant.ChannelTypeTaskPlugin}
 	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "generic-alpha"})

@@ -99,6 +99,29 @@ func TestTokenCountMetaCountsAgentLoopContent(t *testing.T) {
 	}
 }
 
+func TestResponsesToolSearchOutput(t *testing.T) {
+	const foundTools = `[
+		{"type":"function","name":"get_time","description":"Get local time","parameters":{"type":"object","properties":{"city":{"type":"string"}}}},
+		{"type":"function","name":"get_date"}
+	]`
+	const topLevelTools = `[{"type":"tool_search","execution":"client"}]`
+	request := OpenAIResponsesRequest{
+		Input: []byte(`[
+			{"role":"user","content":"Keep it short"},
+			{"type":"tool_search_output","call_id":"call-1","tools":` + foundTools + `},
+			{"type":"tool_search_output","tools":null},
+			{"type":"tool_search_output"}
+		]`),
+		Tools: []byte(topLevelTools),
+	}
+
+	assert.Equal(t, "Keep it short\n"+foundTools+"\n"+topLevelTools, request.GetTokenCountMeta().CombineText)
+	assert.Equal(t, []MediaInput{
+		{Type: "input_text", Text: "Keep it short"},
+		{Type: "input_text", Text: foundTools},
+	}, request.ParseInput())
+}
+
 func TestResponsesInputMedia(t *testing.T) {
 	const input = `[{"role":"user","content":[
 		{"type":"input_text","text":"compare"},

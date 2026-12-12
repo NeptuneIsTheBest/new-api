@@ -127,6 +127,8 @@ func (info *RelayInfo) incrementBillableToolCall(name string) {
 		existing.CallCount++
 		return
 	}
+	// A tool name borrowed from a Responses event would keep the whole event alive.
+	name = strings.Clone(name)
 	info.ResponsesUsageInfo.BuiltInTools[name] = &BuildInToolInfo{
 		ToolName:  name,
 		CallCount: 1,
@@ -167,14 +169,14 @@ func (c *ImageGenerationCallCounter) Observe(item *dto.ResponsesOutput, outputIn
 	if outputIndex != nil && *outputIndex >= 0 {
 		aliases = append(aliases, fmt.Sprintf("index:%d", *outputIndex))
 	}
-	// Repeated stream events usually share an ID or index; skip copying and
-	// hashing their full image payload when an identity is already known.
+	// Repeated stream events usually share an ID or index. Skip hashing their
+	// full image payload when an identity is already known.
 	for _, alias := range aliases {
 		if _, ok := c.seen[alias]; ok {
 			return
 		}
 	}
-	sum := sha256.Sum256([]byte(item.Result))
+	sum := sha256.Sum256(common.StringToByteSlice(item.Result))
 	resultAlias := "result:" + hex.EncodeToString(sum[:])
 	if _, ok := c.seen[resultAlias]; ok {
 		return

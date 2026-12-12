@@ -622,6 +622,40 @@ func TestResponsesWarmupWebSocketContinuation(t *testing.T) {
 	assert.Equal(t, 3, logs[2].CompletionTokens)
 }
 
+func TestResponsesWarmupWebSocketDuplicateDelta(t *testing.T) {
+	const terminal = `{"type":"response.completed","response":{"id":"resp_warm","status":"completed","output":[],"usage":{"total_tokens":0}}}`
+	for _, tc := range []struct{ name, delta string }{
+		{"flat", `{"type":"response.output_text.delta","delta":"hello","delta":null}`},
+		{"nested", `{"type":"response.output_text.delta","response":{"id":"resp_warm"},"delta":"hello","delta":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(ws *websocket.Conn, _ *http.Request) {
+				if _, _, err := ws.ReadMessage(); !assert.NoError(t, err) {
+					return
+				}
+				for _, event := range []string{tc.delta, terminal} {
+					if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(event))) {
+						return
+					}
+				}
+				_, _, _ = ws.ReadMessage()
+			})
+			constant.CountToken = true
+			require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"hi","generate":false}`)))
+			require.NoError(t, fixture.client.SetReadDeadline(time.Now().Add(3*time.Second)))
+			_, data, err := fixture.client.ReadMessage()
+			require.NoError(t, err)
+			assert.Equal(t, tc.delta, string(data))
+			assert.Equal(t, "response.completed", readResponsesWSTestEvent(t, fixture.client)["type"])
+			assertResponsesWSAccounting(t, fixture, []int{1000})
+			var log model.Log
+			require.NoError(t, model.LOG_DB.Where("type = ?", model.LogTypeConsume).First(&log).Error)
+			assert.True(t, gjson.Get(log.Other, "responses_warmup").Bool())
+			assert.Equal(t, 1, log.CompletionTokens)
+		})
+	}
+}
+
 func (fixture *responsesWSBillingTest) postResponses(t *testing.T, body string) (int, string) {
 	t.Helper()
 	request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(body))
@@ -664,6 +698,11 @@ func TestResponsesWarmupHTTPAccounting(t *testing.T) {
 		{name: "null usage", price: fixed, usage: "null", estimate: true, wantQuota: 1000},
 		{name: "empty usage", stream: true, price: fixed, usage: "{}", estimate: true, wantQuota: 1000},
 		{name: "output before zero terminal", stream: true, price: fixed, usage: `{"total_tokens":0}`, delta: `{"type":"response.output_text.delta","delta":"hello"}`, estimate: true, wantQuota: 1000, completion: 1},
+		{name: "duplicate null delta", stream: true, price: fixed, usage: `{"total_tokens":0}`, delta: `{"type":"response.output_text.delta","delta":"hello","delta":null}`, estimate: true, wantQuota: 1000, completion: 1},
+		{name: "null delta only", stream: true, price: fixed, usage: `{"total_tokens":0}`, delta: `{"type":"response.output_text.delta","delta":null}`},
+		{name: "shell output before zero terminal", stream: true, price: fixed, usage: `{"total_tokens":0}`, delta: `{"type":"response.shell_call_output_content.delta","delta":{"stderr":"warning"}}`, estimate: true, wantQuota: 1000},
+		{name: "duplicate null shell delta", stream: true, price: fixed, usage: `{"total_tokens":0}`, delta: `{"type":"response.shell_call_output_content.delta","delta":{"stderr":"warning"},"delta":null}`, estimate: true, wantQuota: 1000},
+		{name: "empty shell output", stream: true, price: fixed, usage: `{"total_tokens":0}`, delta: `{"type":"response.shell_call_output_content.delta","delta":{"stdout":""}}`},
 		{name: "text only in done frame", stream: true, price: fixed, usage: `{"total_tokens":0}`, delta: `{"type":"response.output_text.done","text":"hello"}`, estimate: true, wantQuota: 1000, completion: 1},
 		{name: "partial count is not explicit zero", price: fixed, usage: `{"input_tokens":0}`, estimate: true, wantQuota: 1000},
 		{name: "nontext item on terminal", price: fixed, usage: `{"total_tokens":0}`, output: `[{"type":"function_call","name":"lookup","arguments":"{}"}]`, estimate: true, wantQuota: 1000},
@@ -753,6 +792,9 @@ func TestResponsesWarmupHTTPAccounting(t *testing.T) {
 			require.Equal(t, http.StatusOK, status, body)
 			if tc.stream {
 				assert.Contains(t, body, result)
+				if tc.delta != "" {
+					assert.Contains(t, body, "data: "+tc.delta+"\n\n")
+				}
 			} else {
 				assert.JSONEq(t, result, body)
 			}
@@ -1209,6 +1251,7 @@ func TestResponsesWebSocketInitialUpstreamRejectionRefundsReservation(t *testing
 // TEST_RESPONSES_SQL_DSN / TEST_RESPONSES_LOG_SQL_DSN optionally run these
 // entry-point regressions against isolated real MySQL/PostgreSQL databases.
 func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
+	const completed = `{"type":"response.completed","response":{"id":"first","status":"completed","usage":{"input_tokens":1000,"output_tokens":1,"total_tokens":1001}}}`
 	for _, transport := range []string{"websocket", "http-sse"} {
 		created := `{"type":"response.created","response":{"id":"first","status":"in_progress"}}`
 		if transport == "websocket" {
@@ -1218,33 +1261,48 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 			name, expression, terminal string
 			// sseTerminal is the flat error envelope used by the Responses SSE
 			// protocol; the WebSocket protocol nests the error instead.
-			sseTerminal string
-			delta       bool
-			failed      bool
-			ignored     bool
-			decodeError bool
+			sseTerminal     string
+			deltas          []string
+			failed          bool
+			ignored         bool
+			invalidDelta    bool
+			invalidTerminal bool
 		}{
 			{name: "failed-null-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":null,"error":{"code":"server_error","message":"sensitive upstream detail"}}}`, failed: true},
 			{name: "failed-missing-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed"}}`, failed: true},
 			{name: "failed-actual-usage", expression: `tier("input", p * 2)`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`, failed: true},
-			{name: "failed-estimated-output", expression: `tier("output", c * 2000)`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":null}}`, delta: true, failed: true},
+			{name: "failed-estimated-output", expression: `tier("output", c * 2000)`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":null}}`, deltas: []string{`{"type":"response.output_text.delta","delta":"hello"}`}, failed: true},
 			{name: "error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":500,"error":{"type":"server_error","code":"server_error","message":"Internal server error"}}`, sseTerminal: `{"type":"error","code":"server_error","message":"Internal server error","param":null,"sequence_number":2}`, failed: true},
 			{name: "business-error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Input too long"}}`, sseTerminal: `{"type":"error","code":"context_length_exceeded","message":"Input too long","param":null,"sequence_number":2}`, failed: true, ignored: true},
 			{name: "completed-at-output-limit", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.incomplete","response":{"id":"first","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":1000,"output_tokens":1,"total_tokens":1001}}}`},
 			{name: "completed-terminal-output-only", expression: `tier("output", c * 2000)`, terminal: `{"type":"response.completed","response":{"id":"first","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}]}}`},
 			{name: "completed-zero-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.completed","response":{"id":"first","status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}`},
 			{
-				name:        "completed-invalid-created-at",
-				expression:  `tier("input", p * 2)`,
-				terminal:    `{"type":"response.completed","response":{"id":"first","status":"completed","usage":{"input_tokens":1000,"output_tokens":0,"total_tokens":1000},"created_at":"invalid"}}`,
-				decodeError: true,
+				name:       "completed-shell-output",
+				expression: `tier("input", p * 2)`,
+				deltas: []string{
+					`{"type":"response.shell_call_output_content.delta","sequence_number":1,"item_id":"item_1","output_index":0,"command_index":0,"delta":{"stdout":"result\n","stderr":"warning"}}`,
+					`{"type":"response.shell_call_output_content.delta","response":{"id":"first"},"delta":{"stdout":"more"}}`,
+					`{"type":"response.shell_call_output_content.delta","delta":"legacy output"}`,
+				},
+				terminal: completed,
+			},
+			{
+				name:         "malformed-shell-output",
+				expression:   `tier("input", p * 2)`,
+				deltas:       []string{`{"type":"response.shell_call_output_content.delta","delta":{"stdout":42}}`},
+				terminal:     completed,
+				invalidDelta: true,
+			},
+			{
+				name:            "completed-invalid-created-at",
+				expression:      `tier("input", p * 2)`,
+				terminal:        `{"type":"response.completed","response":{"id":"first","status":"completed","usage":{"input_tokens":1000,"output_tokens":0,"total_tokens":1000},"created_at":"invalid"}}`,
+				invalidTerminal: true,
 			},
 		} {
 			t.Run(transport+"/"+tc.name, func(t *testing.T) {
-				events := []string{created}
-				if tc.delta {
-					events = append(events, `{"type":"response.output_text.delta","delta":"hello"}`)
-				}
+				events := append([]string{created}, tc.deltas...)
 				terminal := tc.terminal
 				if transport == "http-sse" && tc.sseTerminal != "" {
 					terminal = tc.sseTerminal
@@ -1288,7 +1346,14 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 					require.NoError(t, err)
 					require.NoError(t, response.Body.Close())
 					assert.Equal(t, http.StatusOK, response.StatusCode)
-					assert.Equal(t, !tc.decodeError, strings.Contains(string(body), terminal), "unexpected SSE body: %s", body)
+					for _, delta := range tc.deltas {
+						if tc.invalidDelta {
+							assert.NotContains(t, string(body), delta)
+						} else {
+							assert.Equal(t, 1, strings.Count(string(body), "data: "+delta+"\n\n"))
+						}
+					}
+					assert.Equal(t, !tc.invalidTerminal, strings.Contains(string(body), terminal), "unexpected SSE body: %s", body)
 				} else {
 					require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","stream_id":"planner","model":"ws-billing","input":"hi","max_output_tokens":1}`)))
 					for _, expected := range events {
@@ -1299,8 +1364,10 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 				}
 				quotas := []int{1000}
 				expectedSuccesses := int64(1)
-				if tc.decodeError {
+				if tc.invalidTerminal {
 					quotas[0] = 0
+				}
+				if tc.invalidTerminal || tc.invalidDelta {
 					expectedSuccesses = 0
 				}
 				if tc.failed {
@@ -1320,20 +1387,30 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 				var logs []model.Log
 				require.NoError(t, model.LOG_DB.Where("token_id = ? AND type = ?", fixture.token.Id, model.LogTypeConsume).Order("id").Find(&logs).Error)
 				require.Len(t, logs, len(quotas))
+				if terminal == completed {
+					assert.Equal(t, 1000, logs[0].PromptTokens)
+					assert.Equal(t, 1, logs[0].CompletionTokens)
+				}
 				var other map[string]any
 				require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
 				stream := other["stream_status"].(map[string]any)
 				switch {
-				case tc.decodeError:
+				case tc.invalidTerminal, tc.invalidDelta:
 					assert.Equal(t, "error", stream["status"])
 					assert.Equal(t, float64(1), stream["error_count"])
-					assert.NotContains(t, stream, "response_status")
-					assert.Zero(t, logs[0].PromptTokens)
+					if tc.invalidTerminal {
+						assert.NotContains(t, stream, "response_status")
+						assert.Zero(t, logs[0].PromptTokens)
+					} else {
+						assert.Equal(t, "completed", stream["response_status"])
+					}
 				case tc.failed:
 					assert.Equal(t, "error", stream["status"])
 					assert.Equal(t, "failed", stream["response_status"])
 				default:
 					assert.Equal(t, "ok", stream["status"])
+					assert.NotContains(t, stream, "error_count")
+					assert.NotContains(t, stream, "errors")
 					if tc.name == "completed-at-output-limit" {
 						assert.Equal(t, "incomplete", stream["response_status"])
 					} else {
@@ -2072,8 +2149,20 @@ func TestResponsesWebSocketSteeringQueuesAndContinuesAgain(t *testing.T) {
 }
 
 func TestResponsesWebSocketSteeringPendingReleasesReservation(t *testing.T) {
-	for _, notification := range []bool{true, false} {
-		t.Run(fmt.Sprintf("notification=%t", notification), func(t *testing.T) {
+	functionOutput := map[string]any{"type": "function_call_output", "call_id": "call-1", "output": "done"}
+	for _, tc := range []struct {
+		notification bool
+		result       map[string]any
+	}{
+		{notification: true, result: functionOutput},
+		{result: functionOutput},
+		{result: map[string]any{
+			"type": "tool_search_output", "call_id": "call-1", "execution": "client", "status": "completed",
+			"tools": []any{map[string]any{"type": "function", "name": "get_time"}},
+		}},
+	} {
+		t.Run(fmt.Sprintf("%s/notification=%t", tc.result["type"], tc.notification), func(t *testing.T) {
+			input := []any{tc.result}
 			fixture := newResponsesWSBillingTest(t, `param("service_tier") == "priority" ? tier("priority", fixed(0.004)) : tier("base", fixed(0.002))`, func(ws *websocket.Conn, _ *http.Request) {
 				readResponsesWSTestEvent(t, ws)
 				sendResponsesWSTestEvent(t, ws, map[string]any{"type": "response.created", "response": map[string]any{"id": "parent", "status": "in_progress"}})
@@ -2081,15 +2170,14 @@ func TestResponsesWebSocketSteeringPendingReleasesReservation(t *testing.T) {
 				assert.Equal(t, "response.steer", steer["type"])
 				sendResponsesWSTestEvent(t, ws, map[string]any{"type": "response.steer.accepted", "steer": map[string]any{"id": "steer-1", "previous_response_id": "parent"}})
 				completeResponsesWSTestRequest(t, ws, "", "parent", 100)
-				if notification {
+				if tc.notification {
 					sendResponsesWSTestEvent(t, ws, map[string]any{"type": "response.steer.pending", "reason": "waiting_for_required_input", "steer": map[string]any{"id": "steer-1", "previous_response_id": "parent"}, "required_input": []any{map[string]any{"type": "function_call_output", "call_id": "call-1"}}})
 				}
 				next := readResponsesWSTestEvent(t, ws)
 				assert.Equal(t, "response.create", next["type"])
+				assert.Equal(t, "parent", next["previous_response_id"])
 				assert.Equal(t, "priority", next["service_tier"])
-				items := next["input"].([]any)
-				require.Len(t, items, 1, "steering input is already held by upstream")
-				assert.Equal(t, "function_call_output", items[0].(map[string]any)["type"])
+				assert.Equal(t, input, next["input"], "steering input is already held by upstream")
 				sendResponsesWSTestEvent(t, ws, map[string]any{"type": "response.created", "response": map[string]any{"id": "child", "previous_response_id": "parent", "status": "in_progress"}})
 				completeResponsesWSTestRequest(t, ws, "", "child", 100)
 				_, _, _ = ws.ReadMessage()
@@ -2100,14 +2188,14 @@ func TestResponsesWebSocketSteeringPendingReleasesReservation(t *testing.T) {
 			for _, expected := range []string{"response.steer.accepted", "response.completed"} {
 				assert.Equal(t, expected, readResponsesWSTestEvent(t, fixture.client)["type"])
 			}
-			if notification {
+			if tc.notification {
 				assert.Equal(t, "response.steer.pending", readResponsesWSTestEvent(t, fixture.client)["type"])
 				require.NoError(t, model.DB.First(fixture.token, fixture.token.Id).Error)
 				assert.Equal(t, 2000, fixture.token.RemainQuota, "unused automatic reservation must be available before pending is delivered")
 				sendResponsesWSTestEvent(t, fixture.client, map[string]any{"type": "response.create", "model": "ws-billing", "input": "unrelated request"})
 				assert.Equal(t, float64(http.StatusBadRequest), readResponsesWSTestEvent(t, fixture.client)["status"])
 			}
-			sendResponsesWSTestEvent(t, fixture.client, map[string]any{"type": "response.create", "model": "ws-billing", "previous_response_id": "parent", "service_tier": "priority", "input": []any{map[string]any{"type": "function_call_output", "call_id": "call-1", "output": "done"}}})
+			sendResponsesWSTestEvent(t, fixture.client, map[string]any{"type": "response.create", "model": "ws-billing", "previous_response_id": "parent", "service_tier": "priority", "input": input})
 			assert.Equal(t, "response.created", readResponsesWSTestEvent(t, fixture.client)["type"])
 			assert.Equal(t, "response.completed", readResponsesWSTestEvent(t, fixture.client)["type"])
 			fixture.closeAndWait(t)
@@ -2548,6 +2636,10 @@ func completeResponsesWSTestRequest(t *testing.T, ws *websocket.Conn, streamID, 
 }
 
 func TestResponsesWebSocketMultiplexesAndQueues(t *testing.T) {
+	shellOutput := map[string]any{
+		"type": "response.shell_call_output_content.delta", "stream_id": "research",
+		"response_id": "first-research", "delta": map[string]any{"stderr": "warning"},
+	}
 	for _, lane := range []string{"planner", ""} {
 		t.Run("lane="+lane, func(t *testing.T) {
 			fixture := newResponsesWSBillingTest(t, `tier("input", p * 2)`, func(ws *websocket.Conn, _ *http.Request) {
@@ -2567,12 +2659,15 @@ func TestResponsesWebSocketMultiplexesAndQueues(t *testing.T) {
 					sendResponsesWSTestEvent(t, ws, event)
 				}
 				sendResponsesWSTestEvent(t, ws, map[string]any{"type": "response.output_text.delta", "stream_id": "research", "delta": "research output"})
+				sendResponsesWSTestEvent(t, ws, shellOutput)
 				completeResponsesWSTestRequest(t, ws, "research", "first-research", 2000)
 				completeResponsesWSTestRequest(t, ws, lane, "first-"+lane, 500)
 				second := readResponsesWSTestEvent(t, ws)
 				assert.Equal(t, "second", second["input"])
 				assert.Equal(t, "gpt-4.1", second["model"])
 				assert.Equal(t, "first-"+lane, second["previous_response_id"])
+				// The completed response ID also suppresses a late delta.
+				sendResponsesWSTestEvent(t, ws, shellOutput)
 				// Neither another lane's terminal nor this lane's previous terminal
 				// may complete or bill the next request a second time.
 				completeResponsesWSTestRequest(t, ws, "research", "first-research", 2000)
@@ -2598,9 +2693,16 @@ func TestResponsesWebSocketMultiplexesAndQueues(t *testing.T) {
 				sendResponsesWSTestEvent(t, fixture.client, event)
 			}
 			completed := make(map[string]bool)
+			var researchEvents []string
 			for len(completed) < 3 {
 				event := readResponsesWSTestEvent(t, fixture.client)
 				require.NotEqual(t, "error", event["type"], "%v", event)
+				if event["stream_id"] == "research" {
+					researchEvents = append(researchEvents, event["type"].(string))
+				}
+				if event["type"] == "response.shell_call_output_content.delta" {
+					assert.Equal(t, shellOutput, event)
+				}
 				if event["type"] != "response.completed" {
 					continue
 				}
@@ -2616,6 +2718,7 @@ func TestResponsesWebSocketMultiplexesAndQueues(t *testing.T) {
 				}
 			}
 			fixture.closeAndWait(t)
+			assert.Equal(t, []string{"response.created", "response.output_text.delta", "response.shell_call_output_content.delta", "response.completed"}, researchEvents)
 			assert.Equal(t, int32(1), fixture.connections.Load())
 			var logs []model.Log
 			require.NoError(t, model.LOG_DB.Where("type = ?", model.LogTypeConsume).Find(&logs).Error)
@@ -3012,45 +3115,97 @@ func TestResponsesWebSocketIsolatesLaneFailures(t *testing.T) {
 }
 
 func TestResponsesWebSocketDefaultCreateErrorScope(t *testing.T) {
-	for _, code := range []string{"previous_response_not_found", "websocket_connection_limit_reached"} {
-		t.Run(code, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, param, control string
+		code                 any
+		closeConnection      bool
+	}{
+		{name: "invalid_value", code: "invalid_value", param: "input"},
+		{name: "invalid_input during interrupt", code: "invalid_input", control: "response.interrupt"},
+		{name: "null code"},
+		{name: "previous_response_not_found", code: "previous_response_not_found", param: "previous_response_id", control: "response.interrupt"},
+		{name: "invalid_stream_id", code: "invalid_stream_id", closeConnection: true},
+		{name: "websocket_stream_limit_reached", code: "websocket_stream_limit_reached", closeConnection: true},
+		{name: "unmatched control target", code: "response_not_active", closeConnection: true},
+		{name: "invalid interrupt parameter", code: "invalid_value", param: "mode", control: "response.interrupt", closeConnection: true},
+		{name: "invalid interrupt event_id", code: "invalid_value", param: "event_id", control: "response.interrupt", closeConnection: true},
+		{name: "invalid cancel event_id", code: "invalid_value", param: "event_id", control: "response.cancel", closeConnection: true},
+		{name: "ambiguous interrupt error", code: "invalid_mode", control: "response.interrupt", closeConnection: true},
+		{name: "websocket_connection_limit_reached", code: "websocket_connection_limit_reached", control: "response.interrupt", closeConnection: true},
+		{name: "server_error", code: "server_error", closeConnection: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			resumeNamed := make(chan struct{}, 1)
 			defer close(resumeNamed)
+			status, errorType := http.StatusBadRequest, "invalid_request_error"
+			if tc.code == "server_error" {
+				status, errorType = http.StatusInternalServerError, "server_error"
+			}
+			upstreamError := map[string]any{"type": errorType, "code": tc.code, "param": tc.param, "message": "Request rejected"}
 			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.0002))`, func(ws *websocket.Conn, _ *http.Request) {
 				require.Equal(t, "named", readResponsesWSTestEvent(t, ws)["stream_id"])
 				sendResponsesWSTestEvent(t, ws, map[string]any{"type": "response.created", "stream_id": "named", "response": map[string]any{"id": "named-response"}})
-				require.Equal(t, "response.interrupt", readResponsesWSTestEvent(t, ws)["type"])
 				create := readResponsesWSTestEvent(t, ws)
-				require.NotContains(t, create, "stream_id")
-				require.Equal(t, "missing", create["previous_response_id"])
-				sendResponsesWSTestEvent(t, ws, map[string]any{"type": "error", "status": 400, "error": map[string]any{"type": "invalid_request_error", "code": code, "message": "Request rejected"}})
-				if code == "previous_response_not_found" {
-					if _, ok := <-resumeNamed; !ok {
-						return
+				if tc.control != "" {
+					// The named cancel and default create run in separate workers.
+					control := readResponsesWSTestEvent(t, ws)
+					if create["type"] == tc.control {
+						create, control = control, create
 					}
-					sendResponsesWSTestEvent(t, ws, map[string]any{"type": "response.interrupt.accepted", "response_id": "named-response"})
-					completeResponsesWSTestRequest(t, ws, "named", "named-response", 1)
-					require.Equal(t, "retry", readResponsesWSTestEvent(t, ws)["input"])
-					completeResponsesWSTestRequest(t, ws, "", "retry-response", 1)
+					require.Equal(t, tc.control, control["type"])
+					require.Equal(t, "control-named", control["event_id"])
 				}
+				require.Equal(t, "response.create", create["type"])
+				require.NotContains(t, create, "stream_id")
+				require.NotContains(t, create, "event_id")
+				if tc.code == "previous_response_not_found" {
+					require.Equal(t, "missing", create["previous_response_id"])
+				}
+				sendResponsesWSTestEvent(t, ws, map[string]any{"type": "error", "status": status, "error": upstreamError})
+				if tc.closeConnection {
+					_, _, _ = ws.ReadMessage()
+					return
+				}
+				if _, ok := <-resumeNamed; !ok {
+					return
+				}
+				if tc.control == "response.interrupt" {
+					sendResponsesWSTestEvent(t, ws, map[string]any{"type": "response.interrupt.accepted", "response_id": "named-response"})
+				}
+				completeResponsesWSTestRequest(t, ws, "named", "named-response", 1)
+				require.Equal(t, "retry", readResponsesWSTestEvent(t, ws)["input"])
+				completeResponsesWSTestRequest(t, ws, "", "retry-response", 1)
 				_, _, _ = ws.ReadMessage()
 			})
 			client := fixture.client
 			sendResponsesWSTestEvent(t, client, map[string]any{"type": "response.create", "model": "ws-billing", "stream_id": "named", "input": "first"})
 			require.Equal(t, "response.created", readResponsesWSTestEvent(t, client)["type"])
-			sendResponsesWSTestEvent(t, client, map[string]any{"type": "response.interrupt", "response_id": "named-response", "event_id": "interrupt-named"})
-			sendResponsesWSTestEvent(t, client, map[string]any{"type": "response.create", "model": "ws-billing", "event_id": "create-default", "previous_response_id": "missing", "input": "continue"})
+			if tc.control != "" {
+				sendResponsesWSTestEvent(t, client, map[string]any{"type": tc.control, "response_id": "named-response", "event_id": "control-named"})
+			}
+			create := map[string]any{"type": "response.create", "model": "ws-billing", "event_id": "create-default", "input": "continue"}
+			if tc.code == "previous_response_not_found" {
+				create["previous_response_id"] = "missing"
+			}
+			sendResponsesWSTestEvent(t, client, create)
 			rejection := readResponsesWSTestEvent(t, client)
 			require.Equal(t, "error", rejection["type"])
-			require.Equal(t, code, rejection["error"].(map[string]any)["code"])
-			if code == "websocket_connection_limit_reached" {
+			assert.Equal(t, float64(status), rejection["status"])
+			assert.Equal(t, upstreamError, rejection["error"])
+			assert.NotContains(t, rejection, "stream_id")
+			if tc.closeConnection {
+				require.NotContains(t, rejection, "event_id")
 				_, _, err := client.ReadMessage()
 				require.True(t, websocket.IsCloseError(err, websocket.CloseInternalServerErr), "unexpected close: %v", err)
+				fixture.closeAndWait(t)
+				assertResponsesWSAccounting(t, fixture, []int{100, 100})
 				return
 			}
 			require.Equal(t, "create-default", rejection["event_id"])
 			resumeNamed <- struct{}{}
-			require.Equal(t, map[string]any{"type": "response.interrupt.accepted", "response_id": "named-response"}, readResponsesWSTestEvent(t, client))
+			if tc.control == "response.interrupt" {
+				require.Equal(t, map[string]any{"type": "response.interrupt.accepted", "response_id": "named-response"}, readResponsesWSTestEvent(t, client))
+			}
 			completed := readResponsesWSTestEvent(t, client)
 			require.Equal(t, "response.completed", completed["type"])
 			assert.Equal(t, "named", completed["stream_id"])

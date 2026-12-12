@@ -440,18 +440,27 @@ func (b *responseBodyWithRequestStorage) Close() error {
 	return b.closeErr
 }
 
+var responsesZstdEncoderPool sync.Pool // *zstd.Encoder
+
 // compressResponsesRequestBody keeps the compressed payload replayable for
 // transport retries. The caller must keep the storage alive until the response
 // body is closed, or release it if the request fails without a response.
 func compressResponsesRequestBody(req *http.Request) (io.Closer, error) {
 	var compressed bytes.Buffer
-	encoder, err := zstd.NewWriter(&compressed,
-		zstd.WithEncoderLevel(zstd.SpeedFastest),
-		zstd.WithEncoderConcurrency(1),
-	)
-	if err != nil {
-		return nil, err
+	encoder, ok := responsesZstdEncoderPool.Get().(*zstd.Encoder)
+	if ok {
+		encoder.Reset(&compressed)
+	} else {
+		var err error
+		encoder, err = zstd.NewWriter(&compressed,
+			zstd.WithEncoderLevel(zstd.SpeedFastest),
+			zstd.WithEncoderConcurrency(1),
+		)
+		if err != nil {
+			return nil, err
+		}
 	}
+
 	source := req.Body
 	if source == nil {
 		source = http.NoBody
@@ -467,6 +476,10 @@ func compressResponsesRequestBody(req *http.Request) (io.Closer, error) {
 	if closeErr != nil {
 		return nil, closeErr
 	}
+	// Detach the request's replay buffer before returning the encoder to the pool.
+	encoder.Reset(io.Discard)
+	responsesZstdEncoderPool.Put(encoder)
+
 	body, closer, err := common.NewOutboundJSONBody(compressed.Bytes())
 	if err != nil {
 		return nil, err

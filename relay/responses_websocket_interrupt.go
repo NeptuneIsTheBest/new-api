@@ -59,12 +59,7 @@ func (s *responsesWSSession) submitInterrupt(body []byte, event responsesWSCreat
 	return lane, nil
 }
 
-func (s *responsesWSSession) handleInterruptEvent(incoming responsesWSMessage) bool {
-	eventType := gjson.GetBytes(incoming.body, "type").String()
-	ack := eventType == "response.interrupt.accepted" || eventType == "response.interrupt.failed"
-	if !ack && eventType != "error" {
-		return false
-	}
+func (s *responsesWSSession) handleInterruptEvent(incoming responsesWSMessage, ack bool) bool {
 	var event responsesWSErrorEvent
 	if err := common.Unmarshal(incoming.body, &event); err != nil && !ack {
 		return false
@@ -95,11 +90,8 @@ func (s *responsesWSSession) handleInterruptEvent(incoming responsesWSMessage) b
 			}
 			possibleInterrupt = true
 			matches := event.EventID != "" && event.EventID == candidate.eventID
-			if event.EventID == "" && event.Error != nil && event.Error.Type == "invalid_request_error" {
-				switch event.Error.Code {
-				case "response_not_found", "response_not_active", "response_already_completed":
-					matches = true
-				}
+			if event.EventID == "" && isResponsesWSControlTargetError(event.Error) {
+				matches = true
 			}
 			if !matches && event.ResponseID == id && (event.EventID == "" || candidate.eventID == "") {
 				// A finished response cannot have another generation failure.

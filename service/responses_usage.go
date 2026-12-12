@@ -61,6 +61,11 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 	}
 	if a.info.IsResponsesWarmup() {
 		a.warmupOutput = a.warmupOutput || event.Item != nil || event.Delta != "" || strings.HasSuffix(event.Type, "_call.completed")
+		// Shell output only affects warmup detection.
+		if shell := event.ShellOutputDelta; shell != nil && !a.warmupOutput {
+			a.warmupOutput = shell.Stdout != nil && *shell.Stdout != "" ||
+				shell.Stderr != nil && *shell.Stderr != ""
+		}
 		if !a.warmupOutput && (strings.HasSuffix(event.Type, ".done") || strings.HasSuffix(event.Type, ".added") || event.Type == "response.image_generation_call.partial_image") {
 			// Some providers send only a done frame. Read the original frame
 			// so JSON fields omitted from the lightweight SSE decoder count too.
