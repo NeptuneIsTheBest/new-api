@@ -75,12 +75,23 @@
       "get": {
         "summary": "获取模型列表",
         "deprecated": false,
-        "description": "获取当前可用的模型列表。\n\n根据请求头自动识别返回格式：\n- 包含 `x-api-key` 和 `anthropic-version` 头时返回 Anthropic 格式\n- 包含 `x-goog-api-key` 头或 `key` 查询参数时返回 Gemini 格式\n- 其他情况返回 OpenAI 格式\n",
+        "description": "获取当前令牌可用的模型列表。按以下顺序识别返回格式。\n\n- 同时包含 `x-api-key` 和 `anthropic-version` 头时返回 Anthropic 格式\n- 包含 `x-goog-api-key` 头或 `key` 查询参数时返回 Gemini 格式\n- 包含有效的 `client_version` 查询参数时返回 Codex 原生模型目录\n- 其他情况返回 OpenAI 格式\n\nCodex 目录仅包含当前分组中已启用且有上游元数据的 Codex 渠道模型，遵循令牌和计费可见性限制。模型别名可直接用于请求。无可用模型时返回空数组。目录超过 1 MiB 时先精简可选字段，再按上游优先级保留模型。",
         "operationId": "listModels",
         "tags": [
           "获取模型列表"
         ],
         "parameters": [
+          {
+            "name": "client_version",
+            "in": "query",
+            "description": "Codex 客户端版本号，由客户端自动附加。",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "example": "0.178.0"
+            }
+          },
           {
             "name": "key",
             "in": "query",
@@ -128,11 +139,25 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ModelsResponse"
+                  "anyOf": [
+                    { "$ref": "#/components/schemas/ModelsResponse" },
+                    { "$ref": "#/components/schemas/GeminiModelsResponse" },
+                    { "$ref": "#/components/schemas/CodexModelsResponse" }
+                  ]
                 }
               }
             },
             "headers": {}
+          },
+          "503": {
+            "description": "Codex 模型目录暂时不可用，例如所有候选渠道均无法拉取且无可用缓存。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "401": {
             "description": "认证失败",
@@ -2420,6 +2445,36 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/Model"
+            }
+          }
+        }
+      },
+      "CodexModelsResponse": {
+        "type": "object",
+        "required": ["models"],
+        "properties": {
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "Codex ModelInfo 对象，包含客户端版本对应的推理、工具、上下文和指令配置。",
+              "required": ["slug", "display_name", "priority", "visibility", "supported_in_api", "supported_reasoning_levels", "shell_type", "support_verbosity", "truncation_policy", "experimental_supported_tools"],
+              "properties": {
+                "slug": { "type": "string", "description": "可请求的本地模型名" },
+                "display_name": { "type": "string" },
+                "priority": { "type": "integer" },
+                "visibility": { "type": "string" },
+                "supported_in_api": { "type": "boolean" },
+                "context_window": { "type": "integer", "format": "int64", "nullable": true },
+                "default_reasoning_level": { "type": "string", "nullable": true },
+                "supported_reasoning_levels": { "type": "array", "items": { "type": "object" } },
+                "shell_type": { "type": "string" },
+                "support_verbosity": { "type": "boolean" },
+                "truncation_policy": { "type": "object" },
+                "experimental_supported_tools": { "type": "array", "items": { "type": "string" } },
+                "base_instructions": { "type": "string" },
+                "model_messages": { "type": "object", "nullable": true }
+              }
             }
           }
         }

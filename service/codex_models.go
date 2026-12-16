@@ -16,6 +16,8 @@ import (
 const (
 	codexLatestReleaseURL      = "https://api.github.com/repos/openai/codex/releases/latest"
 	codexClientVersionCacheTTL = time.Hour
+	// The unfiltered upstream catalog can include long per-model instructions.
+	maxCodexUpstreamBytes = 8 << 20
 )
 
 type codexClientVersionCache struct {
@@ -99,6 +101,84 @@ func FetchCodexModels(
 	oauthKey *CodexOAuthKey,
 	clientVersion string,
 ) (statusCode int, models []string, err error) {
+	statusCode, catalog, err := fetchCodexCatalog(ctx, client, baseURL, oauthKey, clientVersion)
+	return statusCode, catalog.slugs(), err
+}
+
+// Keep the upstream model objects intact, including optional fields introduced
+// by newer clients. Management APIs only need the ordered list of slugs.
+type codexModel map[string]any
+type codexCatalog []codexModel
+
+// Required by ModelInfo in addition to a base instruction or message template.
+var codexModelFields = [...]string{
+	"slug", "display_name", "supported_reasoning_levels", "shell_type", "visibility",
+	"supported_in_api", "priority", "support_verbosity", "truncation_policy", "experimental_supported_tools",
+}
+
+func (catalog codexCatalog) slugs() []string {
+	if catalog == nil {
+		return nil
+	}
+	names := make([]string, 0, len(catalog))
+	for _, item := range catalog {
+		names = append(names, item["slug"].(string))
+	}
+	return names
+}
+
+// Codex decodes the entire array as ModelInfo. A slug alone is usable for
+// channel management but would invalidate every other model in the picker.
+func (catalog codexCatalog) publicModels() map[string]codexModel {
+	models := make(map[string]codexModel, len(catalog))
+nextModel:
+	for _, item := range catalog {
+		messages, _ := item["model_messages"].(map[string]any)
+		_, hasBase := item["base_instructions"].(string)
+		_, hasTemplate := messages["instructions_template"].(string)
+		if !hasBase && !hasTemplate {
+			continue
+		}
+		for _, field := range codexModelFields {
+			if item[field] == nil {
+				continue nextModel
+			}
+		}
+		stripCodexAccountFields(map[string]any(item))
+		models[item["slug"].(string)] = item
+	}
+	return models
+}
+
+// An upstream proxy may decorate individual models with account metadata.
+// Remove those fields before caching, including inside extension objects.
+func stripCodexAccountFields(value any) {
+	switch v := value.(type) {
+	case map[string]any:
+		for name, child := range v {
+			switch strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(name, "_", ""), "-", "")) {
+			case "key", "apikey", "xapikey", "channelkey", "authorization", "token", "accesstoken", "refreshtoken", "idtoken",
+				"account", "accountid", "accountinfo", "chatgptaccountid", "email", "user", "userid", "chatgptuserid",
+				"organizationid", "credential", "credentials", "password", "secret":
+				delete(v, name)
+			default:
+				stripCodexAccountFields(child)
+			}
+		}
+	case []any:
+		for _, child := range v {
+			stripCodexAccountFields(child)
+		}
+	}
+}
+
+func fetchCodexCatalog(
+	ctx context.Context,
+	client *http.Client,
+	baseURL string,
+	oauthKey *CodexOAuthKey,
+	clientVersion string,
+) (int, codexCatalog, error) {
 	if client == nil {
 		return 0, nil, fmt.Errorf("nil http client")
 	}
@@ -140,33 +220,41 @@ func FetchCodexModels(
 	req.Header.Set("User-Agent", "codex-cli/"+clientVersion)
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := client.Do(req)
+	// A redirect must never carry the channel's bearer or account headers.
+	noRedirects := *client
+	noRedirects.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := noRedirects.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return resp.StatusCode, nil, err
-	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return resp.StatusCode, nil, nil
 	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxCodexUpstreamBytes+1))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	if len(body) > maxCodexUpstreamBytes {
+		return resp.StatusCode, nil, fmt.Errorf("codex model catalog exceeds size limit")
+	}
 
 	var result struct {
-		Models []struct {
-			Slug string `json:"slug"`
-		} `json:"models"`
+		Models codexCatalog `json:"models"`
 	}
 	if err := common.Unmarshal(body, &result); err != nil {
 		return resp.StatusCode, nil, err
 	}
+	if result.Models == nil {
+		return resp.StatusCode, nil, fmt.Errorf("missing codex model catalog")
+	}
 
 	seen := make(map[string]struct{}, len(result.Models))
-	models = make([]string, 0, len(result.Models))
+	models := make(codexCatalog, 0, len(result.Models))
 	for _, item := range result.Models {
-		slug := strings.TrimSpace(item.Slug)
+		slug, _ := item["slug"].(string)
+		slug = strings.TrimSpace(slug)
 		if slug == "" {
 			continue
 		}
@@ -174,7 +262,8 @@ func FetchCodexModels(
 			continue
 		}
 		seen[slug] = struct{}{}
-		models = append(models, slug)
+		item["slug"] = slug
+		models = append(models, item)
 	}
 	return resp.StatusCode, models, nil
 }

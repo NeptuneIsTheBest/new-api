@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"sort"
 	"strings"
@@ -45,6 +46,41 @@ func GetGroupEnabledModels(group string) []string {
 	// Find distinct models
 	DB.Table("abilities").Where(commonGroupCol+" = ? and enabled = ?", group, true).Distinct("model").Pluck("model", &models)
 	return models
+}
+
+// GetEnabledModelChannelIDs orders each model's sources by the requested
+// groups, then by the same preference used for its owner in /v1/models.
+func GetEnabledModelChannelIDs(ctx context.Context, groups []string, channelType int) (map[string][]int, error) {
+	if len(groups) == 0 {
+		return nil, nil
+	}
+	type route struct {
+		Group     string
+		Model     string
+		ChannelId int
+	}
+	var routes []route
+	err := DB.WithContext(ctx).Table("abilities").
+		Select("abilities."+commonGroupCol+", abilities.model, abilities.channel_id").
+		Joins("JOIN channels ON channels.id = abilities.channel_id").
+		Where("channels.type = ? AND channels.status = ? AND abilities.enabled = ?", channelType, common.ChannelStatusEnabled, true).
+		Where("abilities."+commonGroupCol+" IN ?", groups).
+		Order("COALESCE(abilities.priority, 0) DESC, abilities.weight DESC, abilities.channel_id ASC").
+		Scan(&routes).Error
+	if err != nil {
+		return nil, err
+	}
+	byGroup := make(map[string][]route, len(groups))
+	for _, r := range routes {
+		byGroup[r.Group] = append(byGroup[r.Group], r)
+	}
+	result := make(map[string][]int)
+	for _, group := range groups {
+		for _, r := range byGroup[group] {
+			result[r.Model] = append(result[r.Model], r.ChannelId)
+		}
+	}
+	return result, nil
 }
 
 // IsModelConfiguredForGroups checks enabled and disabled channel abilities for

@@ -13,8 +13,35 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/reasoning"
 	"github.com/gin-gonic/gin"
 )
+
+// ResolveModelMapping follows a channel's redirects. A self-map explicitly
+// stops resolution, even when the unsuffixed name has another mapping.
+func ResolveModelMapping(origin string, mapping map[string]string) (name string, matched bool, err error) {
+	if len(mapping) == 0 {
+		return origin, false, nil
+	}
+	current := origin
+	visited := map[string]bool{origin: true}
+	for {
+		next := mapping[current]
+		if next == "" {
+			next = mapping[reasoning.BaseModelName(current)]
+		}
+		switch {
+		case next == "":
+			return current, current != origin, nil
+		case next == current:
+			return current, true, nil
+		case visited[next]:
+			return "", false, errors.New("model_mapping_contains_cycle")
+		}
+		visited[next] = true
+		current = next
+	}
+}
 
 func GetChannelConstraints(c *gin.Context) *dto.ChannelConstraints {
 	if c == nil {

@@ -53,6 +53,7 @@ const (
 	MsgRelayRequestRejected              = "relay.request_rejected"
 	MsgRelayRequestPluginFailed          = "relay.request_plugin_failed"
 	MsgRelayResponseRejected             = "relay.response_rejected"
+	MsgCodexModelsUnavailable            = "relay.codex_models_unavailable"
 )
 
 // Emails and the name of the token created at registration, in the

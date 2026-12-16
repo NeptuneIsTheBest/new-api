@@ -6,13 +6,18 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -61,8 +66,21 @@ func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
 		},
 		{
 			name:          "Gemini API key query",
-			path:          "/v1/models?key=modelstestkey",
+			path:          "/v1/models?key=modelstestkey&client_version=0.178.0",
 			expectedField: "models",
+		},
+		{
+			name:           "unrelated version parameter",
+			path:           "/v1/models?client_version=invalid",
+			headerName:     "Authorization",
+			expectedObject: "list",
+			expectedField:  "data",
+		},
+		{
+			name:          "Anthropic takes precedence over Codex",
+			path:          "/v1/models?client_version=0.178.0",
+			headerName:    "x-api-key",
+			expectedField: "has_more",
 		},
 	}
 
@@ -75,6 +93,9 @@ func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
 				if test.headerName == "Authorization" {
 					value = "Bearer " + value
 				}
+				if test.headerName == "x-api-key" {
+					request.Header.Set("anthropic-version", "2023-06-01")
+				}
 				request.Header.Set(test.headerName, value)
 			}
 
@@ -85,11 +106,146 @@ func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
 			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
 			assert.Contains(t, payload, test.expectedField)
 			assert.NotContains(t, payload, "error")
+			if test.expectedField == "models" {
+				assert.Contains(t, payload, "nextPageToken")
+			}
 			if test.expectedObject != "" {
 				assert.Equal(t, test.expectedObject, payload["object"])
 			}
 		})
 	}
+}
+
+func TestListModelsCodexCatalog(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, i18n.Init())
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+	oldSelfUse := operation_setting.SelfUseModeEnabled
+	oldGroups := setting.UserUsableGroups2JSONString()
+	oldRatios := ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() {
+		operation_setting.SelfUseModeEnabled = oldSelfUse
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(oldGroups))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldRatios))
+	})
+	operation_setting.SelfUseModeEnabled = true
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"auto":"Auto","default":"Default","vip":"VIP"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":1}`))
+
+	user := model.User{Username: "catalog", Group: "default", Status: common.UserStatusEnabled, Quota: 100}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "catalogkey", Status: common.TokenStatusEnabled, UnlimitedQuota: true,
+		Group: "auto", ModelLimitsEnabled: true, ModelLimits: "local,cycle,missing,foreign,disabled,other"}
+	require.NoError(t, token.SetAutoGroups([]string{"vip", "default"}))
+	require.NoError(t, model.DB.Create(&token).Error)
+	token.Id, token.Key, token.ModelLimits = 0, "secondkey", "native"
+	require.NoError(t, model.DB.Create(&token).Error)
+	token.Id, token.Key, token.ModelLimits = 0, "retrykey", "local,slow"
+	require.NoError(t, model.DB.Create(&token).Error)
+
+	var requests atomic.Int32
+	backupCalled := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		assert.Equal(t, "/backend-api/codex/models", r.URL.Path)
+		assert.Equal(t, "Bearer upstream-secret", r.Header.Get("Authorization"))
+		account := r.Header.Get("ChatGPT-Account-Id")
+		version := r.URL.Query().Get("client_version")
+		assert.Equal(t, "codex-cli/"+version, r.UserAgent())
+		switch {
+		case version == "0.180.0" && account == "slow":
+			// An unrelated channel must not block a retry of the local alias.
+			select {
+			case <-backupCalled:
+			case <-r.Context().Done():
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		case version == "0.180.0" && account == "backup":
+			close(backupCalled)
+		case version != "0.178.0":
+			assert.Equal(t, "preferred", account)
+			http.Error(w, "private upstream failure", http.StatusBadGateway)
+			return
+		default:
+			assert.Equal(t, "preferred", account)
+			assert.Equal(t, "client_version=0.178.0", r.URL.RawQuery)
+		}
+		fmt.Fprint(w, `{"account_id":"private","models":[
+			{"slug":"native","display_name":"Native","priority":1,"visibility":"list","supported_in_api":true,
+			 "supported_reasoning_levels":[{"effort":"high","description":"High"}],"shell_type":"unified_exec",
+			 "support_verbosity":false,"experimental_supported_tools":[],"truncation_policy":{"mode":"tokens","limit":10000},
+			 "context_window":272000,"model_messages":{"instructions_template":"instructions"},"upgrade":{"model":"unlisted"},
+			 "access_token":"private","extra":{"accountId":"private","capability":true}},
+			{"slug":"unlisted"}]}`)
+	}))
+	defer upstream.Close()
+	mapping := `{"local":"intermediate","intermediate":"native@effort:high","cycle":"redirect","redirect":"cycle",
+		"foreign":"native","disabled":"native","other":"native"}`
+	for _, ch := range []model.Channel{
+		{Type: constant.ChannelTypeCodex, Name: "default", Group: "default", Models: "local", Priority: common.GetPointer(int64(99))},
+		{Type: constant.ChannelTypeCodex, Name: "backup", Group: "vip", Models: "local", Priority: common.GetPointer(int64(1))},
+		{Type: constant.ChannelTypeCodex, Name: "preferred", Group: "vip", Models: "local,native,cycle,missing", Priority: common.GetPointer(int64(2))},
+		{Type: constant.ChannelTypeCodex, Name: "slow", Group: "vip", Models: "slow"},
+		{Type: constant.ChannelTypeCodex, Name: "other", Group: "excluded", Models: "foreign"},
+		{Type: constant.ChannelTypeCodex, Name: "disabled", Group: "vip", Models: "disabled", Status: common.ChannelStatusManuallyDisabled},
+		{Type: constant.ChannelTypeOpenAI, Name: "unrelated", Group: "vip", Models: "other"},
+	} {
+		ch.Key = fmt.Sprintf(`{"access_token":"upstream-secret","account_id":%q}`, ch.Name)
+		ch.ModelMapping, ch.BaseURL = &mapping, &upstream.URL
+		require.NoError(t, model.DB.Create(&ch).Error)
+		require.NoError(t, ch.AddAbilities(nil))
+	}
+	engine := gin.New()
+	SetRelayRouter(engine)
+	list := func(key, version string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodGet, "/v1/models?client_version="+version, nil)
+		request.Header.Set("Authorization", "Bearer "+key)
+		request.Header.Set("Accept-Language", "en")
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, request)
+		return recorder
+	}
+	assert.Equal(t, http.StatusUnauthorized, list("invalid", "0.178.0").Code)
+	first := list("catalogkey", "0.178.0")
+	require.Equal(t, http.StatusOK, first.Code, first.Body.String())
+	var payload struct {
+		Models []map[string]any `json:"models"`
+	}
+	require.NoError(t, common.Unmarshal(first.Body.Bytes(), &payload))
+	require.Len(t, payload.Models, 1)
+	local := payload.Models[0]
+	assert.Equal(t, "local", local["slug"])
+	assert.Equal(t, "local", local["display_name"])
+	assert.Equal(t, float64(272000), local["context_window"])
+	assert.Equal(t, map[string]any{"instructions_template": "instructions"}, local["model_messages"])
+	assert.Equal(t, map[string]any{"capability": true}, local["extra"])
+	assert.NotContains(t, local, "upgrade")
+	assert.NotContains(t, first.Body.String(), "private")
+	assert.NotContains(t, first.Body.String(), "upstream-secret")
+
+	second := list("secondkey", "0.178.0")
+	require.Equal(t, http.StatusOK, second.Code)
+	require.NoError(t, common.Unmarshal(second.Body.Bytes(), &payload))
+	require.Len(t, payload.Models, 1)
+	assert.Equal(t, "native", payload.Models[0]["slug"])
+	assert.Equal(t, "Native", payload.Models[0]["display_name"])
+	assert.EqualValues(t, 1, requests.Load())
+
+	failed := list("secondkey", "0.179.0")
+	assert.Equal(t, http.StatusServiceUnavailable, failed.Code)
+	assert.Contains(t, failed.Body.String(), "codex_models_unavailable")
+	assert.NotContains(t, failed.Body.String(), "private")
+	partial := list("retrykey", "0.180.0")
+	require.Equal(t, http.StatusOK, partial.Code)
+	require.NoError(t, common.Unmarshal(partial.Body.Bytes(), &payload))
+	require.Len(t, payload.Models, 1)
+	assert.Equal(t, "local", payload.Models[0]["slug"])
+	assert.EqualValues(t, 5, requests.Load())
+
+	operation_setting.SelfUseModeEnabled = false
+	assert.JSONEq(t, `{"models":[]}`, list("secondkey", "0.178.0").Body.String())
+	assert.EqualValues(t, 5, requests.Load())
 }
 
 func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {

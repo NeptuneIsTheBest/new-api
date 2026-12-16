@@ -9,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
@@ -242,9 +243,14 @@ func ListModels(c *gin.Context, modelType int) {
 		}
 	}
 
-	userModelNames := make([]string, 0)
 	groups, err := getModelListGroups(c)
 	if err != nil {
+		if modelType == constant.ChannelTypeCodex {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": types.OpenAIError{
+				Message: i18n.T(c, i18n.MsgDatabaseError), Type: "server_error", Code: "database_error",
+			}})
+			return
+		}
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "get user group failed",
@@ -253,28 +259,31 @@ func ListModels(c *gin.Context, modelType int) {
 	}
 	ownerGroups := groups.ownerGroups
 	modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
-	var tokenModelLimit map[string]bool
-	if modelLimitEnable {
-		s, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
-		if ok {
-			tokenModelLimit, _ = s.(map[string]bool)
+	tokenModelLimit, _ := common.GetContextKeyType[map[string]bool](c, constant.ContextKeyTokenModelLimit)
+	visible := func(modelName string) bool {
+		if modelLimitEnable && !tokenModelLimit[modelName] && !tokenModelLimit[ratio_setting.RoutingMatchModelName(modelName)] {
+			return false
 		}
-		if tokenModelLimit == nil {
-			tokenModelLimit = map[string]bool{}
+		return acceptUnsetRatioModel || helper.HasModelBillingConfig(modelName)
+	}
+	if modelType == constant.ChannelTypeCodex {
+		c.Header("Cache-Control", "private, no-store")
+		catalog, err := service.CodexModelCatalog(c.Request.Context(), c.Query("client_version"), ownerGroups, visible)
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": types.OpenAIError{
+				Message: i18n.T(c, i18n.MsgCodexModelsUnavailable), Type: "server_error", Code: "codex_models_unavailable",
+			}})
+			return
 		}
+		c.Data(http.StatusOK, "application/json; charset=utf-8", catalog)
+		return
 	}
 	models := service.GetGroupsEnabledModels(ownerGroups)
+	userModelNames := make([]string, 0, len(models))
 	for _, modelName := range models {
-		if modelLimitEnable {
-			matchingName := ratio_setting.RoutingMatchModelName(modelName)
-			if !tokenModelLimit[modelName] && !tokenModelLimit[matchingName] {
-				continue
-			}
+		if visible(modelName) {
+			userModelNames = append(userModelNames, modelName)
 		}
-		if !acceptUnsetRatioModel && !helper.HasModelBillingConfig(modelName) {
-			continue
-		}
-		userModelNames = append(userModelNames, modelName)
 	}
 
 	ownerByModel := map[string]string{}

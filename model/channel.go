@@ -1275,8 +1275,12 @@ func (channel *Channel) GetHeaderOverride() map[string]any {
 }
 
 func GetChannelsByIds(ids []int) ([]*Channel, error) {
+	return GetChannelsByIdsWithContext(context.Background(), ids)
+}
+
+func GetChannelsByIdsWithContext(ctx context.Context, ids []int) ([]*Channel, error) {
 	var channels []*Channel
-	err := DB.Where("id in (?)", ids).Find(&channels).Error
+	err := DB.WithContext(ctx).Where("id in (?)", ids).Find(&channels).Error
 	return channels, err
 }
 

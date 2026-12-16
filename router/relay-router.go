@@ -1,6 +1,7 @@
 package router
 
 import (
+	"regexp"
 	"strings"
 
 	"github.com/QuantumNous/new-api/constant"
@@ -11,6 +12,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+// Codex appends its version to the models URL, including for custom providers.
+var codexClientVersion = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
 
 func SetRelayRouter(router *gin.Engine) {
 	router.Use(middleware.CORS())
@@ -23,11 +27,14 @@ func SetRelayRouter(router *gin.Engine) {
 	modelsRouter.Use(middleware.TokenAuth())
 	{
 		modelsRouter.GET("", func(c *gin.Context) {
+			version := c.Query("client_version")
 			switch {
 			case c.GetHeader("x-api-key") != "" && c.GetHeader("anthropic-version") != "":
 				controller.ListModels(c, constant.ChannelTypeAnthropic)
 			case c.GetHeader("x-goog-api-key") != "" || c.Query("key") != "": // 单独的适配
 				controller.ListModels(c, constant.ChannelTypeGemini)
+			case len(version) <= 64 && codexClientVersion.MatchString(version):
+				controller.ListModels(c, constant.ChannelTypeCodex)
 			default:
 				controller.ListModels(c, constant.ChannelTypeOpenAI)
 			}
