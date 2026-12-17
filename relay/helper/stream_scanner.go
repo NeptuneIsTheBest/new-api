@@ -16,7 +16,6 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/bytedance/gopkg/util/gopool"
 
@@ -26,7 +25,6 @@ import (
 const (
 	InitialScannerBufferSize    = 64 << 10  // 64KB (64*1024)
 	DefaultMaxScannerBufferSize = 128 << 20 // 64MB (64*1024*1024) default SSE buffer size
-	DefaultPingInterval         = 10 * time.Second
 	// streamWriteTimeout bounds a write blocked on a client that stopped
 	// reading so the unconditional wg.Wait() in cleanup can always finish.
 	// Without it, a connected client with a full TCP buffer (no server
@@ -123,12 +121,6 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		return
 	}
 
-	// Finish the request keepalive before changing headers. The scanner owns
-	// subsequent ping and data writes through its shared write mutex.
-	if writer := keepAliveWriter(c); writer != nil {
-		writer.stop()
-	}
-
 	// 无条件新建 StreamStatus
 	info.StreamStatus = relaycommon.NewStreamStatus()
 
@@ -140,8 +132,6 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		stopChan    = make(chan bool, 3) // 增加缓冲区避免阻塞
 		scanner     = NewStreamScanner(resp.Body)
 		ticker      = time.NewTicker(streamingTimeout)
-		pingTicker  *time.Ticker
-		writeMutex  sync.Mutex     // Mutex to protect concurrent writes
 		wg          sync.WaitGroup // 用于等待所有 goroutine 退出
 		cleanupOnce sync.Once
 		stopOnce    sync.Once
@@ -153,17 +143,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		})
 	}
 
-	generalSettings := operation_setting.GetGeneralSetting()
-	pingEnabled := generalSettings.PingIntervalEnabled && !info.DisablePing
-	pingInterval := time.Duration(generalSettings.PingIntervalSeconds) * time.Second
-	if pingInterval <= 0 {
-		pingInterval = DefaultPingInterval
-	}
-
-	if pingEnabled {
-		pingTicker = time.NewTicker(pingInterval)
-	}
-
+	pingInterval := ResponseSSEPingInterval(c, info)
 	logger.LogDebug(c, "relay timeout seconds: %d", common.RelayTimeout)
 	logger.LogDebug(c, "relay max idle conns: %d", common.RelayMaxIdleConns)
 	logger.LogDebug(c, "relay max idle conns per host: %d", common.RelayMaxIdleConnsPerHost)
@@ -179,10 +159,6 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			}
 
 			ticker.Stop()
-			if pingTicker != nil {
-				pingTicker.Stop()
-			}
-
 			wg.Wait()
 		})
 	}
@@ -190,59 +166,26 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	defer cleanup()
 
 	scanner.Split(bufio.ScanLines)
-	copyCodexSSEHeaders(c, resp)
 	SetEventStreamHeaders(c)
+	copyCodexSSEHeaders(c, resp)
+	if pingInterval > 0 {
+		StartStreamKeepAlive(c, pingInterval)
+	}
+	writer := keepAliveWriter(c)
+	var pingDone <-chan struct{}
+	if writer != nil {
+		if pingInterval == 0 {
+			writer.stop()
+		} else {
+			defer writer.stop()
+			writer.mutex.Lock()
+			writer.publishHeaders()
+			writer.mutex.Unlock()
+			pingDone = writer.done
+		}
+	}
 
 	ctx = context.WithValue(ctx, "stop_chan", stopChan)
-
-	// Handle ping data sending with improved error handling
-	if pingEnabled && pingTicker != nil {
-		wg.Add(1)
-		gopool.Go(func() {
-			defer func() {
-				if r := recover(); r != nil {
-					logger.LogError(c, common.LogText("ping goroutine panic: %v", r))
-					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPanic, fmt.Errorf("ping panic: %v", r))
-					stop()
-				}
-				logger.LogDebug(c, "ping goroutine exited")
-				wg.Done()
-			}()
-
-			// 添加超时保护，防止 goroutine 无限运行
-			maxPingDuration := 30 * time.Minute // 最大 ping 持续时间
-			pingTimeout := time.NewTimer(maxPingDuration)
-			defer pingTimeout.Stop()
-
-			for {
-				select {
-				case <-pingTicker.C:
-					var err error
-					func() {
-						writeMutex.Lock()
-						defer writeMutex.Unlock()
-						err = PingData(c)
-					}()
-					if err != nil {
-						logger.LogError(c, common.LogText("ping data error: %s", err.Error()))
-						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPingFail, err)
-						return
-					}
-					logger.LogDebug(c, "ping data sent")
-				case <-ctx.Done():
-					return
-				case <-stopChan:
-					return
-				case <-c.Request.Context().Done():
-					// 监听客户端断开连接
-					return
-				case <-pingTimeout.C:
-					logger.LogError(c, common.LogText("ping goroutine max duration reached"))
-					return
-				}
-			}
-		})
-	}
 
 	dataChan := make(chan string, 10)
 	sr := newStreamResult(info.StreamStatus)
@@ -259,11 +202,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		}()
 		for data := range dataChan {
 			sr.reset()
-			func() {
-				writeMutex.Lock()
-				defer writeMutex.Unlock()
-				dataHandler(data, sr)
-			}()
+			dataHandler(data, sr)
 			if sr.IsStopped() {
 				return
 			}
@@ -342,6 +281,12 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	select {
 	case <-ticker.C:
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, nil)
+	case <-pingDone:
+		if writer.pingErr != nil {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPingFail, writer.pingErr)
+		} else {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, c.Request.Context().Err())
+		}
 	case <-stopChan:
 		// EndReason already set by the goroutine that triggered stopChan
 	case <-c.Request.Context().Done():

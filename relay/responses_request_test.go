@@ -89,7 +89,7 @@ func TestResponsesHTTPPrewarmPassthrough(t *testing.T) {
 
 // Return an upstream error after capturing the request so forwarding tests
 // exercise ResponsesHelper without entering quota settlement.
-func newResponsesImageCaptureUpstream(t *testing.T) (string, <-chan []byte) {
+func newResponsesCaptureUpstream(t *testing.T) (string, <-chan []byte) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	captured := make(chan []byte, 1)
@@ -113,11 +113,155 @@ func newResponsesImageCaptureUpstream(t *testing.T) (string, <-chan []byte) {
 	return server.URL, captured
 }
 
+func captureResponsesRequest(t *testing.T, c *gin.Context, info *relaycommon.RelayInfo, captured <-chan []byte) []byte {
+	t.Helper()
+	apiErr := ResponsesHelper(c, info)
+	require.NotNil(t, apiErr)
+	require.Equal(t, "request_captured", string(apiErr.GetErrorCode()), "%v", apiErr)
+	require.NotEmpty(t, captured, "upstream did not receive the request")
+	return <-captured
+}
+
+func newResponsesHTTPTestRequest(t *testing.T, upstream, path, body string) (*gin.Context, *relaycommon.RelayInfo) {
+	t.Helper()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", gin.MIMEJSON)
+	t.Cleanup(func() { common.CleanupBodyStorage(c) })
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-test")
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream)
+	var format types.RelayFormat = types.RelayFormatOpenAIResponses
+	if path == "/v1/responses/compact" {
+		format = types.RelayFormatOpenAIResponsesCompaction
+	}
+	req, err := helper.GetAndValidateRequest(c, format)
+	require.NoError(t, err)
+	info, err := relaycommon.GenRelayInfo(c, format, req, nil)
+	require.NoError(t, err)
+	return c, info
+}
+
+func TestResponsesOfficialRequestFields(t *testing.T) {
+	// Exercise the complete field sets at the HTTP boundary. The capture server
+	// deliberately doesn't enforce model-specific combinations of options.
+	const tools = `[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}},"strict":false}]`
+	const shared = `"model":"gpt-test","input":"hello","instructions":"Be brief",
+		"image":{"context_compression":"enabled"},"previous_response_id":"resp_1",
+		"prompt_cache_key":"key","prompt_cache_options":{"mode":"explicit","ttl":"30m"},
+		"prompt_cache_retention":"24h","safety_identifier":"client-1","service_tier":"default",
+		"reasoning":{"mode":"standard","context":"auto","summary":"detailed","generate_summary":"auto",
+			"experimental":{"persistent":{"deadline":"24h"}}},"tools":` + tools
+	const create = `{` + shared + `,
+		"access_programs":{"cyber":"standard"},"background":false,"background_options":{"completion_window":"soonest"},
+		"context_management":[{"type":"compaction","compact_threshold":4096}],"conversation":"conv_1",
+		"include":["reasoning.encrypted_content"],"max_output_tokens":128,"max_tool_calls":1,
+		"metadata":{"source":"test"},"moderation":{"model":"omni-moderation-latest"},"parallel_tool_calls":false,
+		"prompt":{"id":"pmpt_1"},"storage_routing":{"routing_key":"tenant-1"},"store":false,
+		"stream":true,"stream_options":{"include_obfuscation":false},"temperature":0,
+		"text":{"format":{"type":"text"}},"tool_choice":"auto","top_logprobs":0,"top_p":0,
+		"truncation":"auto","user":"user-1"}`
+
+	settings := model_setting.GetGlobalSettings()
+	previous := settings.PassThroughRequestEnabled
+	t.Cleanup(func() { settings.PassThroughRequestEnabled = previous })
+	upstream, captured := newResponsesCaptureUpstream(t)
+	for _, endpoint := range []struct {
+		path, body string
+		fields     int
+	}{
+		{"/v1/responses", create, 35},
+		{"/v1/responses/compact", `{` + shared + `}`, 12},
+	} {
+		for _, mode := range []struct {
+			name                    string
+			other                   dto.ChannelOtherSettings
+			channelPass, globalPass bool
+			filtered                []string
+		}{
+			{name: "default", filtered: []string{"service_tier", "safety_identifier", "stream_options"}},
+			{
+				name:  "allow fields",
+				other: dto.ChannelOtherSettings{AllowServiceTier: true, AllowSafetyIdentifier: true, AllowIncludeObfuscation: true},
+			},
+			{
+				name:     "disable store preserves opt-out",
+				other:    dto.ChannelOtherSettings{DisableStore: true, AllowSafetyIdentifier: true},
+				filtered: []string{"service_tier", "stream_options"},
+			},
+			{name: "channel passthrough", channelPass: true},
+			{name: "global passthrough", globalPass: true},
+		} {
+			t.Run(strings.TrimPrefix(endpoint.path, "/v1/")+"/"+mode.name, func(t *testing.T) {
+				settings.PassThroughRequestEnabled = mode.globalPass
+				c, info := newResponsesHTTPTestRequest(t, upstream, endpoint.path, endpoint.body)
+				common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: mode.channelPass})
+				common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, mode.other)
+				wire := captureResponsesRequest(t, c, info, captured)
+				if mode.channelPass || mode.globalPass {
+					assert.Equal(t, endpoint.body, string(wire))
+					return
+				}
+				var want, got map[string]any
+				require.NoError(t, common.UnmarshalJsonStr(endpoint.body, &want))
+				require.Len(t, want, endpoint.fields)
+				delete(want, "background")
+				delete(want, "background_options")
+				for _, key := range mode.filtered {
+					delete(want, key)
+				}
+				require.NoError(t, common.Unmarshal(wire, &got))
+				assert.Equal(t, want, got)
+				assert.Equal(t, 1, strings.Count(info.Request.GetTokenCountMeta().CombineText, tools))
+			})
+		}
+	}
+}
+
+func TestResponsesOptionalFields(t *testing.T) {
+	settings := model_setting.GetGlobalSettings()
+	previous := settings.PassThroughRequestEnabled
+	t.Cleanup(func() { settings.PassThroughRequestEnabled = previous })
+	settings.PassThroughRequestEnabled = false
+	upstream, captured := newResponsesCaptureUpstream(t)
+	for _, tc := range []struct{ path, body string }{
+		{"/v1/responses", `{"model":"gpt-test","input":"hello"}`},
+		{"/v1/responses", `{"model":"gpt-test","input":"hello","storage_routing":null}`},
+		{"/v1/responses/compact", `{"model":"gpt-test","input":"hello"}`},
+		{"/v1/responses/compact", `{"model":"gpt-test","input":"hello","safety_identifier":"","reasoning":{"generate_summary":""}}`},
+	} {
+		c, info := newResponsesHTTPTestRequest(t, upstream, tc.path, tc.body)
+		common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{AllowSafetyIdentifier: true})
+		wire := captureResponsesRequest(t, c, info, captured)
+		assert.JSONEq(t, tc.body, string(wire), tc.path)
+	}
+}
+
+func TestResponsesCompactReasoningRetry(t *testing.T) {
+	settings := model_setting.GetGlobalSettings()
+	previous := settings.PassThroughRequestEnabled
+	t.Cleanup(func() { settings.PassThroughRequestEnabled = previous })
+	settings.PassThroughRequestEnabled = false
+	upstream, captured := newResponsesCaptureUpstream(t)
+	const body = `{"model":"gpt-test","input":"hi","parallel_tool_calls":false,"tools":[],
+		"reasoning":{"effort":"low","generate_summary":"concise"},"text":{"verbosity":"high"}}`
+	c, info := newResponsesHTTPTestRequest(t, upstream, "/v1/responses/compact", body)
+	for _, attempt := range []struct{ mapping, effort string }{
+		{`{"gpt-test":"gpt-test@thinking:on@effort:high"}`, "high"},
+		{"", "low"},
+	} {
+		c.Set("model_mapping", attempt.mapping)
+		wire := captureResponsesRequest(t, c, info, captured)
+		assert.JSONEq(t, `{"model":"gpt-test","input":"hi","parallel_tool_calls":false,"tools":[],
+			"reasoning":{"effort":"`+attempt.effort+`","generate_summary":"concise"}}`, string(wire))
+	}
+}
+
 func TestResponsesImageContextCompressionForwarding(t *testing.T) {
 	settings := model_setting.GetGlobalSettings()
 	previous := settings.PassThroughRequestEnabled
 	t.Cleanup(func() { settings.PassThroughRequestEnabled = previous })
-	upstream, captured := newResponsesImageCaptureUpstream(t)
+	upstream, captured := newResponsesCaptureUpstream(t)
 	for _, transport := range []string{"http", "compact", "websocket flat", "websocket wrapped"} {
 		for _, tc := range []struct {
 			name, image, override, want           string
@@ -193,14 +337,7 @@ func TestResponsesImageContextCompressionForwarding(t *testing.T) {
 					require.NoError(t, err)
 					info, err := relaycommon.GenRelayInfo(c, format, req, nil)
 					require.NoError(t, err)
-					apiErr := ResponsesHelper(c, info)
-					require.NotNil(t, apiErr)
-					require.Equal(t, "request_captured", string(apiErr.GetErrorCode()), "%v", apiErr)
-					select {
-					case wire = <-captured:
-					default:
-						t.Fatal("upstream did not receive the request")
-					}
+					wire = captureResponsesRequest(t, c, info, captured)
 				}
 				want := tc.image
 				if tc.override != "" {
@@ -216,12 +353,12 @@ func TestResponsesImageContextCompressionForwarding(t *testing.T) {
 	}
 }
 
-func TestResponsesImageContextCompressionRejectsCrossProtocol(t *testing.T) {
+func TestResponsesNativeOptionsRejectCrossProtocol(t *testing.T) {
 	settings := model_setting.GetGlobalSettings()
 	previous := settings.PassThroughRequestEnabled
 	t.Cleanup(func() { settings.PassThroughRequestEnabled = previous })
 	settings.PassThroughRequestEnabled = false
-	upstream, captured := newResponsesImageCaptureUpstream(t)
+	upstream, captured := newResponsesCaptureUpstream(t)
 	for _, target := range []struct {
 		format      types.RelayFormat
 		channelType int
@@ -230,51 +367,51 @@ func TestResponsesImageContextCompressionRejectsCrossProtocol(t *testing.T) {
 		{types.RelayFormatClaude, constant.ChannelTypeAnthropic},
 		{types.RelayFormatGemini, constant.ChannelTypeGemini},
 	} {
-		for _, image := range []string{"", `null`, `{}`, `{"context_compression":"auto"}`, `{"context_compression":"enabled"}`, `{"context_compression":"disabled"}`} {
-			t.Run(string(target.format)+"/"+image, func(t *testing.T) {
-				raw := `{"model":"gpt-test","input":"hello"`
-				if image != "" {
-					raw += `,"image":` + image
-				}
-				raw += `}`
-				c, _ := gin.CreateTestContext(httptest.NewRecorder())
-				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw))
-				c.Request.Header.Set("Content-Type", "application/json")
-				t.Cleanup(func() { common.CleanupBodyStorage(c) })
-				common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-test")
+		for _, tc := range []struct {
+			fields   string
+			rejected []string
+		}{
+			{"", nil},
+			{`,"image":null,"storage_routing":null`, nil},
+			{`,"image":{}`, []string{"image"}},
+			{`,"image":{"context_compression":"auto"}`, []string{"image"}},
+			{`,"image":{"context_compression":"enabled"}`, []string{"image"}},
+			{`,"image":{"context_compression":"disabled"}`, []string{"image"}},
+			{`,"storage_routing":{}`, []string{"storage_routing"}},
+			{`,"storage_routing":{"routing_key":"tenant-1"}`, []string{"storage_routing"}},
+			{`,"image":{},"storage_routing":{}`, []string{"image", "storage_routing"}},
+		} {
+			t.Run(string(target.format)+"/"+tc.fields, func(t *testing.T) {
+				raw := `{"model":"gpt-test","input":"hello"` + tc.fields + `}`
+				c, info := newResponsesHTTPTestRequest(t, upstream, "/v1/responses", raw)
 				common.SetContextKey(c, constant.ContextKeyChannelType, target.channelType)
-				common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream)
 				common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{
 					ToolLossPolicy: string(types.ConversionLossPolicyAllow),
 					AdvancedCustom: &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{
 						IncomingPath: "/v1/responses", UpstreamPath: "/v1/chat/completions", Converter: relayconvert.ConverterOpenAIResponsesToOpenAIChat,
 					}}},
 				})
-				req, err := helper.GetAndValidateResponsesRequest(c)
-				require.NoError(t, err)
-				info := relaycommon.GenRelayInfoResponses(c, req)
-				apiErr := ResponsesHelper(c, info)
-				require.NotNil(t, apiErr)
-				if image == "" || image == "null" {
-					require.Equal(t, "request_captured", string(apiErr.GetErrorCode()))
-					select {
-					case wire := <-captured:
-						assert.False(t, gjson.GetBytes(wire, "image").Exists())
-					default:
-						t.Fatal("upstream did not receive the converted request")
-					}
+				if len(tc.rejected) == 0 {
+					wire := captureResponsesRequest(t, c, info, captured)
+					assert.False(t, gjson.GetBytes(wire, "image").Exists())
+					assert.False(t, gjson.GetBytes(wire, "storage_routing").Exists())
 					return
 				}
+				apiErr := ResponsesHelper(c, info)
+				require.NotNil(t, apiErr)
 				assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
 				assert.Equal(t, types.ErrorCodeConvertRequestFailed, apiErr.GetErrorCode())
 				assert.True(t, types.IsSkipRetryError(apiErr))
 				var loss *types.ConversionLossError
 				require.ErrorAs(t, apiErr, &loss)
-				require.Len(t, loss.Diagnostics, 1)
-				assert.Equal(t, "image", loss.Diagnostics[0].Path)
-				assert.Equal(t, types.RelayFormatOpenAIResponses, string(loss.Diagnostics[0].From))
-				assert.Equal(t, target.format, loss.Diagnostics[0].To)
-				assert.Empty(t, captured, "rejected image options must not reach upstream")
+				var paths []string
+				for _, diagnostic := range loss.Diagnostics {
+					paths = append(paths, diagnostic.Path)
+					assert.Equal(t, types.RelayFormatOpenAIResponses, string(diagnostic.From))
+					assert.Equal(t, target.format, diagnostic.To)
+				}
+				assert.ElementsMatch(t, tc.rejected, paths)
+				assert.Empty(t, captured, "rejected options must not reach upstream")
 			})
 		}
 	}

@@ -2361,7 +2361,7 @@ func TestRemoveDisabledFieldsSkipWhenChannelPassThroughEnabled(t *testing.T) {
 		"store":true,
 		"stream_options":{"include_obfuscation":false}
 	}`
-	settings := dto.ChannelOtherSettings{}
+	settings := dto.ChannelOtherSettings{DisableStore: true}
 
 	body := []byte(input)
 	out, err := RemoveDisabledFields(body, settings, true)
@@ -2380,9 +2380,10 @@ func TestRemoveDisabledFieldsSkipWhenGlobalPassThroughEnabled(t *testing.T) {
 	input := `{
 		"service_tier":"flex",
 		"safety_identifier":"user-123",
+		"store":true,
 		"stream_options":{"include_obfuscation":false}
 	}`
-	settings := dto.ChannelOtherSettings{}
+	settings := dto.ChannelOtherSettings{DisableStore: true}
 
 	body := []byte(input)
 	out, err := RemoveDisabledFields(body, settings, false)
@@ -2504,11 +2505,29 @@ func TestRemoveDisabledFieldsPreservesRawJSON(t *testing.T) {
 		{
 			name:  "individual permissions preserve allowed fields during filtering",
 			input: `{"service_tier":"flex","speed":"fast","safety_identifier":"user","store":false,"stream_options":{"include_obfuscation":false}}`,
-			want:  `{"service_tier":"flex","safety_identifier":"user","stream_options":{"include_obfuscation":false}}`,
+			want:  `{"service_tier":"flex","safety_identifier":"user","store":false,"stream_options":{"include_obfuscation":false}}`,
 			settings: dto.ChannelOtherSettings{
 				AllowServiceTier: true, AllowSafetyIdentifier: true,
 				AllowIncludeObfuscation: true, DisableStore: true,
 			},
+		},
+		{
+			name:     "restricted store leaves an explicit opt-out untouched",
+			input:    ` { "store" : false } `,
+			want:     ` { "store" : false } `,
+			settings: dto.ChannelOtherSettings{DisableStore: true},
+		},
+		{
+			name:     "restricted store removes opt-in without affecting nested fields",
+			input:    `{"store":true,"metadata":{"store":true}}`,
+			want:     `{"metadata":{"store":true}}`,
+			settings: dto.ChannelOtherSettings{DisableStore: true},
+		},
+		{
+			name:     "restricted store keeps only boolean false among duplicate keys",
+			input:    `{"store":null,"store":0,"st\u006fre":false,"store":"false","store":true}`,
+			want:     `{"st\u006fre":false}`,
+			settings: dto.ChannelOtherSettings{DisableStore: true},
 		},
 		{
 			name:  "null and false controlled values are still removed",

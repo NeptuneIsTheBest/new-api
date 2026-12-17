@@ -2,6 +2,7 @@ package channel
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -10,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/MoeForge/moego/regexp"
 	common2 "github.com/QuantumNous/new-api/common"
@@ -21,7 +21,6 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -57,7 +56,7 @@ func SetupApiRequestHeader(info *common.RelayInfo, c *gin.Context, req *http.Hea
 	} else if info.RelayMode == constant.RelayModeRealtime {
 		// websocket
 	} else {
-		req.Set("Content-Type", c.Request.Header.Get("Content-Type"))
+		req.Set("Content-Type", cmp.Or(info.ImageEditContentType, c.GetHeader("Content-Type")))
 		req.Set("Accept", c.Request.Header.Get("Accept"))
 		if info.IsStream && c.Request.Header.Get("Accept") == "" {
 			req.Set("Accept", "text/event-stream")
@@ -292,6 +291,24 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 
 		headerOverride[key] = value
 	}
+	if info.ImageEditContentType == "" || !hasClientRequest {
+		return headerOverride, nil
+	}
+
+	// Wildcards, client_header and pass_headers can all copy the client's
+	// boundary over a rebuilt image form. Keep explicit channel values.
+	contentType := strings.TrimSpace(headerOverride["content-type"])
+	if contentType == "" || contentType != strings.TrimSpace(c.GetHeader("Content-Type")) {
+		return headerOverride, nil
+	}
+	if info.HasChannelMeta() {
+		for name, value := range info.HeadersOverride {
+			if strings.EqualFold(strings.TrimSpace(name), "Content-Type") && value == contentType {
+				return headerOverride, nil
+			}
+		}
+	}
+	delete(headerOverride, "content-type")
 	return headerOverride, nil
 }
 
@@ -505,7 +522,7 @@ func DoFormRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBod
 	}
 	ApplyUpstreamBodyMetadata(req, requestBody)
 	// set form data
-	req.Header.Set("Content-Type", c.Request.Header.Get("Content-Type"))
+	req.Header.Set("Content-Type", cmp.Or(info.ImageEditContentType, c.GetHeader("Content-Type")))
 	headers := req.Header
 	err = a.SetupRequestHeader(c, &headers, info)
 	if err != nil {
@@ -657,13 +674,10 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 			policy.String())
 	}
 
-	if info.IsStream {
+	if info.IsStream && !helper.IsImageRelay(info) {
 		helper.SetEventStreamHeaders(c)
-		// 处理流式请求的 ping 保活
-		generalSettings := operation_setting.GetGeneralSetting()
-		if generalSettings.PingIntervalEnabled && !info.DisablePing {
-			pingInterval := time.Duration(generalSettings.PingIntervalSeconds) * time.Second
-			stopPinger := helper.StartStreamKeepAlive(c, pingInterval)
+		if interval := helper.SSEPingInterval(c, info); interval > 0 {
+			stopPinger := helper.StartStreamKeepAlive(c, interval)
 			defer stopPinger()
 		}
 	}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -17,7 +18,9 @@ import (
 	appdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/wsmanager"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -788,6 +791,104 @@ func TestResponsesWSQueuedCreateRetainsOnlyFrame(t *testing.T) {
 		ids[reply.StreamID] = reply.EventID
 	}
 	assert.Equal(t, map[string]string{"busy": "evt-queued", "other": "evt-fresh"}, ids)
+}
+
+func TestResponsesWSKeepAliveTracksEachConnection(t *testing.T) {
+	client, server, cleanupClient := newTestWebSocketPair(t)
+	defer cleanupClient()
+	target, upstream, cleanupTarget := newTestWebSocketPair(t)
+	defer cleanupTarget()
+
+	// Advance the relay's virtual clock, then inspect the ordered frames
+	// buffered on each real socket. Neither peer sends Pongs in this test.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := &responsesWSSession{ctx: ctx, client: server, pingInterval: time.Minute}
+		s.clientPing = wsmanager.StartKeepAlive(ctx, server, s.pingInterval)
+		require.True(t, s.setTarget(target))
+		synctest.Wait()
+		time.Sleep(45 * time.Second)
+		require.NoError(t, s.writeClient(nil, responsesWSMessage{kind: websocket.TextMessage, body: []byte("first")}))
+		time.Sleep(45 * time.Second)
+		require.NoError(t, s.writeClient(nil, responsesWSMessage{kind: websocket.TextMessage, body: []byte("second")}))
+		require.NoError(t, s.writeTarget(websocket.TextMessage, []byte("request")))
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		cancel()
+		s.clientPing.Stop()
+		s.targetPing.Stop()
+		time.Sleep(2 * time.Minute)
+	})
+
+	for _, tc := range []struct {
+		sender, peer *websocket.Conn
+		messages     []string
+		pingsBefore  []int
+	}{
+		{server, client, []string{"first", "second", "end"}, []int{0, 0, 2}},
+		{target, upstream, []string{"request", "end"}, []int{1, 3}},
+	} {
+		pings := 0
+		tc.peer.SetPingHandler(func(string) error { pings++; return nil })
+		require.NoError(t, tc.peer.SetReadDeadline(time.Now().Add(3*time.Second)))
+		require.NoError(t, tc.sender.SetWriteDeadline(time.Now().Add(3*time.Second)))
+		require.NoError(t, tc.sender.WriteMessage(websocket.TextMessage, []byte("end")))
+		for i, want := range tc.messages {
+			kind, data, err := tc.peer.ReadMessage()
+			require.NoError(t, err)
+			assert.Equal(t, websocket.TextMessage, kind)
+			assert.Equal(t, want, string(data))
+			assert.Equal(t, tc.pingsBefore[i], pings)
+		}
+	}
+}
+
+func TestRealtimeControlFramesPreserveUsageAndCancellation(t *testing.T) {
+	client, server, closeClient := newTestWebSocketPair(t)
+	defer closeClient()
+	target, upstream, closeTarget := newTestWebSocketPair(t)
+	defer closeTarget()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/realtime", nil)
+	info := relaycommon.GenRelayInfoWs(c, server)
+	info.ChannelMeta = &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o-realtime"}
+	info.UsePrice = true
+	info.TargetWs = target
+	info.ClientPing = wsmanager.StartKeepAlive(ctx, server, time.Minute)
+	info.TargetPing = wsmanager.StartKeepAlive(ctx, target, time.Minute)
+	defer info.ClientPing.Stop()
+	defer info.TargetPing.Stop()
+	result := make(chan *dto.RealtimeUsage, 1)
+	go func() {
+		_, usage := openai.OpenaiRealtimeHandler(c, info)
+		result <- usage
+	}()
+
+	const input = `{"type":"input_audio_buffer.commit"}`
+	const output = `{"type":"response.done","response":{"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}`
+	deadline := time.Now().Add(3 * time.Second)
+	for _, peer := range []*websocket.Conn{client, upstream} {
+		require.NoError(t, peer.SetReadDeadline(deadline))
+		require.NoError(t, peer.WriteControl(websocket.PingMessage, []byte("probe"), deadline))
+	}
+	require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(input)))
+	require.NoError(t, upstream.WriteMessage(websocket.TextMessage, []byte(output)))
+	for peer, want := range map[*websocket.Conn]string{client: output, upstream: input} {
+		_, data, err := peer.ReadMessage()
+		require.NoError(t, err)
+		assert.Equal(t, want, string(data))
+	}
+	cancel()
+	select {
+	case usage := <-result:
+		require.NotNil(t, usage)
+		assert.Equal(t, dto.RealtimeUsage{InputTokens: 3, OutputTokens: 2, TotalTokens: 5}, *usage)
+	case <-time.After(3 * time.Second):
+		t.Fatal("Realtime readers did not stop after cancellation")
+	}
 }
 
 func TestResponsesWSShutdownInterruptsBusyWriter(t *testing.T) {

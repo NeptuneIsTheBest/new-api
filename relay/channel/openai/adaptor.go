@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -27,6 +28,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/common_handler"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
 	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -518,135 +520,136 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 }
 
 func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.ImageRequest) (any, error) {
-	switch info.RelayMode {
-	case relayconstant.RelayModeImagesEdits:
-		if isJSONRequest(c) {
-			return request, nil
-		}
-
-		var requestBody bytes.Buffer
-		writer := multipart.NewWriter(&requestBody)
-
-		writer.WriteField("model", request.Model)
-		// 使用已解析的 multipart 表单，避免重复解析
-		mf := c.Request.MultipartForm
-		if mf == nil {
-			form, err := common.ParseMultipartFormReusable(c)
-			if err != nil {
-				return nil, fmt.Errorf("failed to parse multipart form: %w", err)
-			}
-			c.Request.MultipartForm = form
-			c.Request.PostForm = url.Values(form.Value)
-			mf = form
-		}
-
-		// 写入所有非文件字段
-		if mf != nil {
-			for key, values := range mf.Value {
-				if key == "model" {
-					continue
-				}
-				for _, value := range values {
-					writer.WriteField(key, value)
-				}
-			}
-		}
-
-		if mf != nil && mf.File != nil {
-			// Check if "image" field exists in any form, including array notation
-			var imageFiles []*multipart.FileHeader
-			var exists bool
-
-			// First check for standard "image" field
-			if imageFiles, exists = mf.File["image"]; !exists || len(imageFiles) == 0 {
-				// If not found, check for "image[]" field
-				if imageFiles, exists = mf.File["image[]"]; !exists || len(imageFiles) == 0 {
-					// If still not found, iterate through all fields to find any that start with "image["
-					foundArrayImages := false
-					for fieldName, files := range mf.File {
-						if strings.HasPrefix(fieldName, "image[") && len(files) > 0 {
-							foundArrayImages = true
-							imageFiles = append(imageFiles, files...)
-						}
-					}
-
-					// If no image fields found at all
-					if !foundArrayImages && (len(imageFiles) == 0) {
-						return nil, errors.New("image is required")
-					}
-				}
-			}
-
-			// Process all image files
-			for i, fileHeader := range imageFiles {
-				file, err := fileHeader.Open()
-				if err != nil {
-					return nil, fmt.Errorf("failed to open image file %d: %w", i, err)
-				}
-
-				// If multiple images, use image[] as the field name
-				fieldName := "image"
-				if len(imageFiles) > 1 {
-					fieldName = "image[]"
-				}
-
-				// Determine MIME type based on file extension
-				mimeType := detectImageMimeType(fileHeader.Filename)
-
-				// Create a form file with the appropriate content type
-				h := make(textproto.MIMEHeader)
-				h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, fieldName, fileHeader.Filename))
-				h.Set("Content-Type", mimeType)
-
-				part, err := writer.CreatePart(h)
-				if err != nil {
-					return nil, fmt.Errorf("create form part failed for image %d: %w", i, err)
-				}
-
-				if _, err := io.Copy(part, file); err != nil {
-					return nil, fmt.Errorf("copy file failed for image %d: %w", i, err)
-				}
-
-				// 复制完立即关闭，避免在循环内使用 defer 占用资源
-				_ = file.Close()
-			}
-
-			for _, name := range []string{"mask", "markup"} {
-				files, exists := mf.File[name]
-				if !exists || len(files) == 0 {
-					continue
-				}
-				file, err := files[0].Open()
-				if err != nil {
-					return nil, fmt.Errorf("failed to open %s file", name)
-				}
-
-				h := make(textproto.MIMEHeader)
-				h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, name, files[0].Filename))
-				h.Set("Content-Type", detectImageMimeType(files[0].Filename))
-
-				part, err := writer.CreatePart(h)
-				if err != nil {
-					return nil, fmt.Errorf("create form file failed for %s", name)
-				}
-
-				if _, err := io.Copy(part, file); err != nil {
-					return nil, fmt.Errorf("copy %s file failed", name)
-				}
-				_ = file.Close()
-			}
-		} else {
-			return nil, errors.New("no multipart form data found")
-		}
-
-		// 关闭 multipart 编写器以设置分界线
-		writer.Close()
-		c.Request.Header.Set("Content-Type", writer.FormDataContentType())
-		return &requestBody, nil
-
-	default:
+	if info.RelayMode != relayconstant.RelayModeImagesEdits || isJSONRequest(c) {
 		return request, nil
 	}
+	form := c.Request.MultipartForm
+	if form == nil {
+		var err error
+		form, err = helper.ParseImageEditForm(c)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	images := helper.ImageEditFiles(form, info.GetChannelType())
+	if len(images) == 0 {
+		return nil, types.NewErrorWithStatusCode(errors.New("image is required"), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	// Each attempt replaces whole field values. The client form and its file
+	// headers must remain available to subsequent channels.
+	fields := make(url.Values, len(form.Value)+1)
+	maps.Copy(fields, form.Value)
+	fields.Set("model", request.Model)
+	if !info.HasChannelMeta() || !info.ChannelOtherSettings.AllowSafetyIdentifier {
+		fields.Del("safety_identifier")
+	}
+	return &ImageEditForm{Form: multipart.Form{Value: fields, File: form.File}, images: images}, nil
+}
+
+// ImageEditForm keeps uploaded files out of parameter overrides. Encode only
+// after the relay has validated the fields it will actually send.
+type ImageEditForm struct {
+	multipart.Form
+	images []*multipart.FileHeader
+}
+
+// ApplyParamOverride exposes only the text fields to the channel rules. Treat
+// n as a number so the same numeric conditions work on JSON and form requests.
+func (form *ImageEditForm) ApplyParamOverride(info *relaycommon.RelayInfo, count int) error {
+	fields := make(map[string]any, len(form.Value))
+	for key, values := range form.Value {
+		switch {
+		case key == "n":
+			fields[key] = count
+		case len(values) == 1:
+			fields[key] = values[0]
+		default:
+			fields[key] = values
+		}
+	}
+	data, err := common.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	data, err = relaycommon.ApplyParamOverrideWithRelayInfo(data, info)
+	if err != nil {
+		return err
+	}
+	var result map[string]common.RawMessage
+	if err := common.Unmarshal(data, &result); err != nil {
+		return err
+	}
+	if result == nil {
+		return errors.New("image edit parameter overrides must preserve an object request")
+	}
+	effective := make(url.Values, len(result))
+	for key, raw := range result {
+		// Only an existing repeated text field represents multiple parts.
+		// Other arrays and objects are a single field containing JSON.
+		if len(form.Value[key]) > 1 && common.GetJsonType(raw) == "array" {
+			var values []string
+			if err := common.Unmarshal(raw, &values); err != nil {
+				return err
+			}
+			effective[key] = values
+			continue
+		}
+		effective.Set(key, common.JsonRawMessageToString(raw))
+	}
+	form.Value = effective
+	return nil
+}
+
+func (form *ImageEditForm) Encode() (*bytes.Buffer, string, error) {
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	for key, values := range form.Value {
+		for _, value := range values {
+			if err := writer.WriteField(key, value); err != nil {
+				return nil, "", err
+			}
+		}
+	}
+	field := "image"
+	if len(form.images) > 1 {
+		field = "image[]"
+	}
+	for _, image := range form.images {
+		if err := writeImageEditFile(writer, field, image); err != nil {
+			return nil, "", err
+		}
+	}
+	for _, name := range []string{"mask", "markup"} {
+		if files := form.File[name]; len(files) > 0 {
+			if err := writeImageEditFile(writer, name, files[0]); err != nil {
+				return nil, "", err
+			}
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, "", err
+	}
+	return &body, writer.FormDataContentType(), nil
+}
+
+func writeImageEditFile(writer *multipart.Writer, name string, header *multipart.FileHeader) error {
+	file, err := header.Open()
+	if err != nil {
+		return fmt.Errorf("failed to open %s file: %w", name, err)
+	}
+	defer file.Close()
+	part, err := writer.CreatePart(textproto.MIMEHeader{
+		"Content-Disposition": {multipart.FileContentDisposition(name, header.Filename)},
+		"Content-Type":        {detectImageMimeType(header.Filename)},
+	})
+	if err != nil {
+		return fmt.Errorf("create form part failed for %s: %w", name, err)
+	}
+	if _, err := io.Copy(part, file); err != nil {
+		return fmt.Errorf("copy file failed for %s: %w", name, err)
+	}
+	return nil
 }
 
 func isJSONRequest(c *gin.Context) bool {

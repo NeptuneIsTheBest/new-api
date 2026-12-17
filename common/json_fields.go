@@ -22,6 +22,7 @@ type JSONStringField struct {
 
 // ReadBodyJSONTopLevelStrings scans immutable memory bodies in place and disk
 // bodies through an independent reader, leaving the storage cursor untouched.
+// A non-object root returns a nil map, distinct from an object with missing keys.
 func ReadBodyJSONTopLevelStrings(storage BodyStorage, names ...string) (map[string]JSONStringField, error) {
 	if storage.IsDisk() {
 		reader, err := storage.NewReader()
@@ -43,6 +44,7 @@ func ReadBodyJSONTopLevelStrings(storage BodyStorage, names ...string) (map[stri
 // selected string fields. Unlike Decoder.Decode or Token, it does not buffer
 // ignored values, including individual large strings and numbers. Memory is
 // bounded by the reader buffer, nesting depth and the selected string values.
+// Like ReadBodyJSONTopLevelStrings, it returns a nil map for a non-object root.
 func ReadJSONTopLevelStrings(reader io.Reader, names ...string) (map[string]JSONStringField, error) {
 	scanner := jsonFieldScanner{reader: reader}
 	return scanner.topLevelStrings(names)
@@ -121,12 +123,15 @@ func (s *jsonFieldScanner) document(boolPath []string) error {
 		defer jsonFieldBuffers.Put(buf)
 		s.buf = buf[:0]
 	}
-	_, _, err := s.value(boolPath, false, 0)
+	_, kind, err := s.value(boolPath, false, 0)
 	if err == io.EOF {
 		return ErrInvalidJSON
 	}
 	if err != nil {
 		return err
+	}
+	if kind != '{' {
+		s.fields = nil
 	}
 	_, err = s.next()
 	if err == io.EOF {

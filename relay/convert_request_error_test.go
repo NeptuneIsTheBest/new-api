@@ -1,11 +1,14 @@
 package relay
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -44,6 +47,278 @@ func (*imageReservation) Refund(*gin.Context)        {}
 func (*imageReservation) NeedsRefund() bool          { return false }
 
 func (s *imageReservation) ReserveBeforeSubmit(quota int) error { return s.Reserve(quota) }
+
+type capturedImageRequest struct {
+	header http.Header
+	body   []byte
+}
+
+// Capture the outbound request and stop before quota settlement.
+func newImageCaptureUpstream(t *testing.T) (*httptest.Server, <-chan capturedImageRequest) {
+	t.Helper()
+	received := make(chan capturedImageRequest, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err == nil {
+			received <- capturedImageRequest{r.Header, body}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, `{"error":{"message":"fixture upstream failure","type":"upstream_error"}}`)
+	}))
+	t.Cleanup(upstream.Close)
+	return upstream, received
+}
+
+func TestImageSafetyIdentifier(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	service.InitHttpClient()
+	settings := model_setting.GetGlobalSettings()
+	previous := settings.PassThroughRequestEnabled
+	t.Cleanup(func() { settings.PassThroughRequestEnabled = previous })
+
+	var form strings.Builder
+	writer := multipart.NewWriter(&form)
+	require.NoError(t, writer.WriteField("model", "image-alias"))
+	require.NoError(t, writer.WriteField("prompt", "a cat"))
+	require.NoError(t, writer.WriteField("n", "2"))
+	require.NoError(t, writer.WriteField("user", "legacy"))
+	require.NoError(t, writer.WriteField("safety_identifier", "client-1"))
+	require.NoError(t, writer.WriteField("safety_identifier", ""))
+	part, err := writer.CreateFormFile("image", "input.png")
+	require.NoError(t, err)
+	_, err = io.WriteString(part, "image bytes")
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	const base = `{"model":"image-alias","prompt":"a cat","n":2,"user":"legacy"`
+	for _, tc := range []struct{ name, path, contentType, body string }{
+		{"generation", "/v1/images/generations", gin.MIMEJSON, base + `,"safety_identifier":"client-1"}`},
+		{"edit", "/v1/images/edits", gin.MIMEJSON, base + `,"images":[{"image_url":"https://example.com/input.png"}],"safety_identifier":"client-2"}`},
+		{"empty", "/v1/images/generations", gin.MIMEJSON, base + `,"safety_identifier":""}`},
+		{"null", "/v1/images/generations", gin.MIMEJSON, base + `,"safety_identifier":null}`},
+		{"omitted", "/v1/images/generations", gin.MIMEJSON, base + `}`},
+		{"multipart edit", "/v1/images/edits", writer.FormDataContentType(), form.String()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings.PassThroughRequestEnabled = false
+			upstream, received := newImageCaptureUpstream(t)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			c.Request.Header.Set("Content-Type", tc.contentType)
+			c.Set("model_mapping", `{"image-alias":"gpt-image-2"}`)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "image-alias")
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			request, err := helper.GetAndValidateRequest(c, types.RelayFormatOpenAIImage)
+			require.NoError(t, err)
+			info := relaycommon.GenRelayInfoImage(c, request)
+
+			// Reuse the parsed request across channels, including the original multipart boundary.
+			for _, attempt := range []struct {
+				name                           string
+				allow, channelPass, globalPass bool
+			}{
+				{name: "default"},
+				{name: "allowed", allow: true},
+				{name: "channel passthrough", channelPass: true},
+				{name: "global passthrough", globalPass: true},
+			} {
+				settings.PassThroughRequestEnabled = attempt.globalPass
+				common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{AllowSafetyIdentifier: attempt.allow})
+				common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: attempt.channelPass})
+				apiErr := ImageHelper(c, info)
+				require.NotNil(t, apiErr)
+				require.Equal(t, http.StatusBadGateway, apiErr.StatusCode, "%v", apiErr)
+				require.Len(t, received, 1)
+				wire := <-received
+				if attempt.channelPass || attempt.globalPass {
+					assert.Equal(t, tc.contentType, wire.header.Get("Content-Type"), attempt.name)
+					assert.Equal(t, tc.body, string(wire.body), attempt.name)
+					continue
+				}
+				if tc.contentType != gin.MIMEJSON {
+					edit := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(wire.body))
+					edit.Header = wire.header
+					require.NoError(t, edit.ParseMultipartForm(32<<20))
+					assert.Equal(t, "gpt-image-2", edit.PostForm.Get("model"))
+					assert.Equal(t, "2", edit.PostForm.Get("n"))
+					assert.Equal(t, "legacy", edit.PostForm.Get("user"))
+					assert.Len(t, edit.MultipartForm.File["image"], 1)
+					if attempt.allow {
+						assert.Equal(t, []string{"client-1", ""}, edit.PostForm["safety_identifier"])
+					} else {
+						assert.NotContains(t, edit.PostForm, "safety_identifier")
+					}
+					continue
+				}
+				var want, got map[string]any
+				require.NoError(t, common.UnmarshalJsonStr(tc.body, &want))
+				want["model"] = "gpt-image-2"
+				if !attempt.allow {
+					delete(want, "safety_identifier")
+				}
+				require.NoError(t, common.Unmarshal(wire.body, &got))
+				assert.Equal(t, want, got, attempt.name)
+			}
+		})
+	}
+}
+
+func TestImageEditMultipartReservation(t *testing.T) {
+	service.InitHttpClient()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	require.NoError(t, writer.WriteField("model", "image-alias"))
+	require.NoError(t, writer.WriteField("prompt", "original"))
+	require.NoError(t, writer.WriteField("n", "2"))
+	require.NoError(t, writer.WriteField("tag", "first"))
+	require.NoError(t, writer.WriteField("tag", "second"))
+	for _, name := range []string{"image[10]", "image[2]", "mask", "markup"} {
+		part, err := writer.CreateFormFile(name, name+".png")
+		require.NoError(t, err)
+		_, err = io.WriteString(part, name)
+		require.NoError(t, err)
+	}
+	require.NoError(t, writer.Close())
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	t.Cleanup(func() { common.CleanupBodyStorage(c) })
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(body.Bytes()))
+	c.Request.Header.Set("Content-Type", writer.FormDataContentType())
+	c.Set("model_mapping", `{"image-alias":"gpt-image-2"}`)
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, "image-alias")
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+	request, err := helper.GetAndValidateRequest(c, types.RelayFormatOpenAIImage)
+	require.NoError(t, err)
+	info := relaycommon.GenRelayInfoImage(c, request)
+	reservation := &imageReservation{held: 40000, limit: 80000}
+	info.Billing = reservation
+	info.PriceData = hosttypes.PriceData{UsePrice: true, ModelPrice: 0.04, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}
+
+	// Every attempt starts from the same validated form and retains its files.
+	for _, tc := range []struct {
+		name, override        string
+		channelType           int
+		headers               map[string]any
+		wantEditHeader        string
+		count, status         int
+		tiered, pass, deleted bool
+	}{
+		{name: "oversized", override: `{"n":129}`, status: 400},
+		{name: "fraction", override: `{"n":1.5}`, status: 400},
+		{name: "negative", override: `{"n":-1}`, status: 400},
+		{name: "array", override: `{"n":[1,2]}`, status: 400},
+		{name: "insufficient quota", override: `{"n":5}`, status: 403},
+		{name: "rule rejection", override: `{"operations":[{"mode":"return_error","value":{"message":"blocked","status_code":429}}]}`, status: 429},
+		{name: "numeric condition", override: `{"prompt":"edited","quality":"high","response_format":"url","operations":[
+			{"mode":"set","path":"n","value":4,"conditions":[{"path":"n","mode":"gt","value":1}]},
+			{"mode":"set_header","path":"X-Edit","value":"edited"}
+		]}`, count: 4, wantEditHeader: "edited"},
+		{name: "delete count", override: `{"operations":[{"mode":"delete","path":"n"}]}`, count: 1, deleted: true},
+		{name: "zero defaults to one", override: `{"n":0}`, count: 1},
+		{name: "wildcard headers", override: `{}`, count: 2, headers: map[string]any{"*": ""}},
+		{name: "regex headers", override: `{}`, count: 2, channelType: constant.ChannelTypeNewAPI, headers: map[string]any{"re:(?i)^content-type$": ""}},
+		{name: "client content type", override: `{}`, count: 2, headers: map[string]any{"Content-Type": "{client_header:Content-Type}", "X-Client-Type": "{client_header:Content-Type}"}},
+		{name: "pass headers", override: `{"operations":[{"mode":"pass_headers","value":["Content-Type"]}]}`, count: 2},
+		{name: "expression", override: `{"n":"3"}`, count: 3, tiered: true},
+		{name: "passthrough retry", override: `{"n":4}`, count: 2, pass: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream, received := newImageCaptureUpstream(t)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyChannelType, cmp.Or(tc.channelType, constant.ChannelTypeOpenAI))
+			common.SetContextKey(c, constant.ContextKeyChannelHeaderOverride, tc.headers)
+			var override map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(tc.override, &override))
+			common.SetContextKey(c, constant.ContextKeyChannelParamOverride, override)
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: tc.pass})
+			if tc.tiered {
+				const expr = `tier("image", fixed(0.04)) * image_count`
+				info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), GroupRatio: 1, QuotaPerUnit: common.QuotaPerUnit, EstimatedImageCount: common.GetPointer(2)}
+				input, err := helper.ResolveImageBillingRequestInput(c, info, billingexpr.RequestInput{})
+				require.NoError(t, err)
+				info.BillingRequestInput = &input
+				info.PriceData.UsePrice = false
+			}
+			apiErr := ImageHelper(c, info)
+			require.NotNil(t, apiErr)
+			assert.Equal(t, writer.FormDataContentType(), c.GetHeader("Content-Type"))
+			assert.Equal(t, []string{"2"}, c.Request.PostForm["n"])
+			if tc.status != 0 {
+				assert.Equal(t, tc.status, apiErr.StatusCode, "%v", apiErr)
+				assert.Empty(t, received)
+				return
+			}
+			require.Equal(t, http.StatusBadGateway, apiErr.StatusCode, "%v", apiErr)
+			require.Len(t, received, 1)
+			wire := <-received
+			assert.Equal(t, tc.wantEditHeader, wire.header.Get("X-Edit"))
+			assert.Equal(t, tc.count, info.RequestedImageCount())
+			assert.Equal(t, tc.count*20000, info.PriceData.QuotaToPreConsume)
+			assert.GreaterOrEqual(t, reservation.held, info.PriceData.QuotaToPreConsume)
+			if tc.tiered {
+				assert.Equal(t, tc.count, *info.TieredBillingSnapshot.EstimatedImageCount)
+				assert.Equal(t, 2, *info.BillingRequestInput.ImageCount)
+				assert.Equal(t, int64(2), ojson.GetBytes(info.BillingRequestInput.Body, "n").Int())
+			}
+			if tc.pass {
+				assert.Equal(t, writer.FormDataContentType(), wire.header.Get("Content-Type"))
+				assert.Equal(t, body.Bytes(), wire.body)
+				return
+			}
+			if _, ok := tc.headers["X-Client-Type"]; ok {
+				assert.Equal(t, writer.FormDataContentType(), wire.header.Get("X-Client-Type"))
+			}
+			edit := httptest.NewRequest(http.MethodPost, c.Request.URL.Path, bytes.NewReader(wire.body))
+			edit.Header = wire.header
+			require.NoError(t, edit.ParseMultipartForm(1<<20))
+			if tc.deleted {
+				assert.NotContains(t, edit.PostForm, "n")
+			} else {
+				assert.Equal(t, []string{strconv.Itoa(tc.count)}, edit.PostForm["n"])
+			}
+			assert.Equal(t, []string{"gpt-image-2"}, edit.PostForm["model"])
+			assert.Equal(t, []string{"first", "second"}, edit.PostForm["tag"])
+			if override["prompt"] != nil {
+				assert.Equal(t, []string{"edited"}, edit.PostForm["prompt"])
+				assert.Equal(t, "high", edit.PostForm.Get("quality"))
+				assert.Equal(t, "url", edit.PostForm.Get("response_format"))
+			} else {
+				assert.Equal(t, []string{"original"}, edit.PostForm["prompt"])
+			}
+			for field, expected := range map[string][]string{"image[]": {"image[2]", "image[10]"}, "mask": {"mask"}, "markup": {"markup"}} {
+				files := edit.MultipartForm.File[field]
+				require.Len(t, files, len(expected))
+				for index, file := range files {
+					reader, err := file.Open()
+					require.NoError(t, err)
+					data, err := io.ReadAll(reader)
+					require.NoError(t, reader.Close())
+					require.NoError(t, err)
+					assert.Equal(t, expected[index], string(data))
+				}
+			}
+		})
+	}
+
+	t.Run("passthrough validates the stored upload", func(t *testing.T) {
+		upstream, received := newImageCaptureUpstream(t)
+		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+		common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: true})
+		changed := bytes.Replace(body.Bytes(), []byte("name=\"n\"\r\n\r\n2"), []byte("name=\"n\"\r\n\r\n129"), 1)
+		storage, err := common.CreateBodyStorage(changed)
+		require.NoError(t, err)
+		common.CleanupBodyStorage(c)
+		c.Set(common.KeyBodyStorage, storage)
+		apiErr := ImageHelper(c, info)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+		assert.True(t, types.IsSkipRetryError(apiErr))
+		assert.Empty(t, received)
+	})
+}
 
 func TestImageRequestReservesFinalQuantityBeforeUpstream(t *testing.T) {
 	service.InitHttpClient()
@@ -92,17 +367,7 @@ func TestImageRequestReservesFinalQuantityBeforeUpstream(t *testing.T) {
 		{name: "retry drops the previous attempt's quantity", body: `{"model":"gpt-image-2","n":1}`, count: 1, retryReset: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			received := make(chan []byte, 1)
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				body, err := io.ReadAll(r.Body)
-				if err == nil {
-					received <- body
-				}
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadGateway)
-				_, _ = io.WriteString(w, `{"error":{"message":"fixture upstream failure","type":"upstream_error"}}`)
-			}))
-			t.Cleanup(upstream.Close)
+			upstream, received := newImageCaptureUpstream(t)
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			t.Cleanup(func() { common.CleanupBodyStorage(c) })
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(tc.body))
@@ -155,7 +420,7 @@ func TestImageRequestReservesFinalQuantityBeforeUpstream(t *testing.T) {
 			}
 			assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
 			require.Len(t, received, 1)
-			body := <-received
+			body := (<-received).body
 			switch {
 			case tc.deleted:
 				assert.False(t, ojson.GetBytes(body, member).Exists(), string(body))

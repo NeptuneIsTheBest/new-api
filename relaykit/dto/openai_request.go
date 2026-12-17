@@ -70,7 +70,7 @@ type GeneralOpenAIRequest struct {
 	SafetyIdentifier json.RawMessage `json:"safety_identifier,omitempty"`
 	// Whether or not to store the output of this chat completion request for use in our model distillation or evals products.
 	// 是否存储此次请求数据供 OpenAI 用于评估和优化产品
-	// 注意：默认允许透传，可通过 disable_store 禁用；禁用后可能导致 Codex 无法正常使用
+	// 默认允许透传，开启 disable_store 后仅保留布尔值 false。
 	Store json.RawMessage `json:"store,omitempty"`
 	// Used by OpenAI to cache responses for similar requests to optimize your cache hit rates. Replaces the user field
 	PromptCacheKey       string          `json:"prompt_cache_key,omitempty"`
@@ -251,6 +251,10 @@ func (r *GeneralOpenAIRequest) GetTokenCountMeta() *types.TokenCountMeta {
 					fileMeta = append(fileMeta, meta)
 				} else if m.Type == ContentTypeText {
 					texts = append(texts, m.Text)
+				} else if m.Type == ContentTypeFile {
+					if file := m.GetFile(); file != nil && strings.TrimSpace(file.FileId) != "" {
+						fileMeta = append(fileMeta, &types.FileMeta{FileType: types.FileTypeFile, ReferenceOnly: true})
+					}
 				}
 			}
 		}
@@ -607,11 +611,7 @@ func (m *MediaContent) ToFileSource() types.FileSource {
 		if audio == nil || audio.Data == "" {
 			return nil
 		}
-		mimeType := ""
-		if audio.Format != "" {
-			mimeType = "audio/" + audio.Format
-		}
-		return types.NewFileSourceFromData(audio.Data, mimeType)
+		return types.NewFileSourceFromData(audio.Data, audio.mimeType())
 	case ContentTypeFile:
 		file := m.GetFile()
 		if file == nil || file.FileData == "" {
@@ -643,6 +643,13 @@ func (m *MessageImageUrl) IsRemoteImage() bool {
 type MessageInputAudio struct {
 	Data   string `json:"data"` //base64
 	Format string `json:"format"`
+}
+
+func (a *MessageInputAudio) mimeType() string {
+	if a.Format == "" {
+		return ""
+	}
+	return "audio/" + a.Format
 }
 
 type MessageFile struct {
@@ -1092,8 +1099,9 @@ type OpenAIResponsesRequest struct {
 	// This field is filtered by default and can be enabled via channel setting allow_service_tier.
 	ServiceTier string `json:"service_tier,omitempty"`
 	// Store controls whether upstream may store request/response data.
-	// This field is allowed by default and can be disabled via channel setting disable_store.
+	// With disable_store enabled, the gateway only forwards an explicit boolean false.
 	Store                json.RawMessage `json:"store,omitempty"`
+	StorageRouting       json.RawMessage `json:"storage_routing,omitempty"`
 	PromptCacheKey       json.RawMessage `json:"prompt_cache_key,omitempty"`
 	PromptCacheOptions   json.RawMessage `json:"prompt_cache_options,omitempty"`
 	PromptCacheRetention json.RawMessage `json:"prompt_cache_retention,omitempty"`
@@ -1146,28 +1154,44 @@ func (r *OpenAIResponsesRequest) GetTokenCountMeta() *types.TokenCountMeta {
 	var fileMeta = make([]*types.FileMeta, 0)
 	var texts = make([]string, 0)
 
-	if r.Input != nil {
-		inputs := r.parseInput(kitutil.UnmarshalNoCopy)
-		for _, input := range inputs {
-			if input.Type == "input_image" {
-				if input.ImageUrl != "" {
-					fileMeta = append(fileMeta, &types.FileMeta{
-						FileType: types.FileTypeImage,
-						Source:   types.NewFileSourceFromData(input.ImageUrl, ""),
-						Detail:   input.Detail,
-					})
-				}
-			} else if input.Type == "input_file" {
-				if input.FileUrl != "" {
-					fileMeta = append(fileMeta, &types.FileMeta{
-						FileType: types.FileTypeFile,
-						Source:   types.NewFileSourceFromData(input.FileUrl, ""),
-					})
-				}
-			} else {
-				texts = append(texts, input.Text)
-			}
+	for _, input := range r.parseInput(kitutil.UnmarshalNoCopy) {
+		if input.Type == "input_text" {
+			texts = append(texts, input.Text)
+			continue
 		}
+
+		var file types.FileMeta
+		switch input.Type {
+		case "input_image":
+			file.FileType = types.FileTypeImage
+			file.Detail = input.Detail
+			if strings.TrimSpace(input.ImageUrl) != "" {
+				file.Source = types.NewFileSourceFromData(input.ImageUrl, "")
+			}
+		case "input_file":
+			file.FileType = types.FileTypeFile
+			if strings.TrimSpace(input.FileData) != "" {
+				file.Source = types.NewBase64FileSource(input.FileData, "")
+			} else if strings.TrimSpace(input.FileUrl) != "" {
+				file.Source = types.NewFileSourceFromData(input.FileUrl, "")
+			}
+		case "input_audio":
+			audio := input.InputAudio
+			if audio == nil || strings.TrimSpace(audio.Data) == "" {
+				continue
+			}
+			file.FileType = types.FileTypeAudio
+			file.Source = types.NewBase64FileSource(audio.Data, audio.mimeType())
+		default:
+			continue
+		}
+		if file.Source == nil {
+			if strings.TrimSpace(input.FileId) == "" {
+				continue
+			}
+			file.ReferenceOnly = true
+		}
+		fileMeta = append(fileMeta, &file)
 	}
 
 	if len(r.Instructions) > 0 {
@@ -1225,10 +1249,12 @@ func (r *OpenAIResponsesRequest) GetToolsMap() []map[string]any {
 }
 
 type Reasoning struct {
-	Effort  string          `json:"effort,omitempty"`
-	Summary string          `json:"summary,omitempty"`
-	Mode    json.RawMessage `json:"mode,omitempty"`
-	Context json.RawMessage `json:"context,omitempty"`
+	Effort          string          `json:"effort,omitempty"`
+	Summary         string          `json:"summary,omitempty"`
+	Mode            json.RawMessage `json:"mode,omitempty"`
+	Context         json.RawMessage `json:"context,omitempty"`
+	Experimental    json.RawMessage `json:"experimental,omitempty"`
+	GenerateSummary *string         `json:"generate_summary,omitempty"`
 }
 
 type Input struct {
@@ -1240,23 +1266,28 @@ type Input struct {
 	Arguments json.RawMessage `json:"arguments,omitempty"`
 	ToolInput json.RawMessage `json:"input,omitempty"`
 	Output    json.RawMessage `json:"output,omitempty"`
+	Outputs   json.RawMessage `json:"outputs,omitempty"`
 	Tools     json.RawMessage `json:"tools,omitempty"`
 }
 
 type MediaInput struct {
-	Type     string `json:"type"`
-	Text     string `json:"text,omitempty"`
-	FileUrl  string `json:"file_url,omitempty"`
-	ImageUrl string `json:"image_url,omitempty"`
-	Detail   string `json:"detail,omitempty"` // 仅 input_image 有效
+	Type       string             `json:"type"`
+	Text       string             `json:"text,omitempty"`
+	FileUrl    string             `json:"file_url,omitempty"`
+	FileData   string             `json:"file_data,omitempty"`
+	FileId     string             `json:"file_id,omitempty"`
+	ImageUrl   string             `json:"image_url,omitempty"`
+	Detail     string             `json:"detail,omitempty"` // 仅 input_image 有效
+	InputAudio *MessageInputAudio `json:"input_audio,omitempty"`
 }
 
 // ParseInput parses the Responses API `input` field into MediaInput values with owned strings.
 // Reference implementation mirrors Message.ParseContent:
 //   - input can be a string, treated as an input_text item
 //   - input can be an array of objects with a `type` field
-//     supported types: input_text, output_text, input_image, input_file
-//   - tool-call items contribute their name, arguments or input, and output as input_text
+//     supported content parts: input_text, output_text, input_image, input_file, input_audio
+//   - tool calls contribute their name and arguments or input. Tool outputs may also carry media.
+//   - shell, patch and code interpreter results contribute their logs and any output images
 //   - tool search results contribute their tool definitions as raw JSON text
 func (r *OpenAIResponsesRequest) ParseInput() []MediaInput {
 	return r.parseInput(kitutil.Unmarshal)
@@ -1273,6 +1304,11 @@ func (r *OpenAIResponsesRequest) parseInput(unmarshal func([]byte, any) error) [
 	case "array":
 		var inputs []Input
 		_ = unmarshal(r.Input, &inputs)
+		appendToolText := func(value any) {
+			if text, _ := value.(string); text != "" {
+				mediaInputs = append(mediaInputs, MediaInput{Type: "input_text", Text: text})
+			}
+		}
 		for _, input := range inputs {
 			content := input.Content
 			switch input.Type {
@@ -1282,6 +1318,36 @@ func (r *OpenAIResponsesRequest) parseInput(unmarshal func([]byte, any) error) [
 				content = input.ToolInput
 			case "function_call_output", "custom_tool_call_output", "local_shell_call_output":
 				content = input.Output
+			case "shell_call_output":
+				var chunks []any
+				_ = unmarshal(input.Output, &chunks)
+				for _, raw := range chunks {
+					chunk, _ := raw.(map[string]any)
+					appendToolText(chunk["stdout"])
+					appendToolText(chunk["stderr"])
+				}
+				continue
+			case "apply_patch_call_output":
+				var output string
+				if unmarshal(input.Output, &output) == nil {
+					appendToolText(output)
+				}
+				continue
+			case "code_interpreter_call":
+				var outputs []any
+				_ = unmarshal(input.Outputs, &outputs)
+				for _, raw := range outputs {
+					output, _ := raw.(map[string]any)
+					switch output["type"] {
+					case "logs":
+						appendToolText(output["logs"])
+					case "image":
+						if url, _ := output["url"].(string); strings.TrimSpace(url) != "" {
+							mediaInputs = append(mediaInputs, MediaInput{Type: "input_image", ImageUrl: url})
+						}
+					}
+				}
+				continue
 			case "tool_search_output":
 				if kitutil.GetJsonType(input.Tools) == "array" {
 					mediaInputs = append(mediaInputs, MediaInput{Type: "input_text", Text: string(input.Tools)})
@@ -1299,51 +1365,10 @@ func (r *OpenAIResponsesRequest) parseInput(unmarshal func([]byte, any) error) [
 			case "array":
 				var array []any
 				_ = unmarshal(content, &array)
-				for _, itemAny := range array {
-					// Already parsed MediaContent
-					if media, ok := itemAny.(MediaInput); ok {
+				for _, raw := range array {
+					item, _ := raw.(map[string]any)
+					if media, ok := parseResponsesContentPart(item); ok {
 						mediaInputs = append(mediaInputs, media)
-						continue
-					}
-
-					// Generic map
-					item, ok := itemAny.(map[string]any)
-					if !ok {
-						continue
-					}
-
-					typeVal, ok := item["type"].(string)
-					if !ok {
-						continue
-					}
-					switch typeVal {
-					case "input_text", "output_text":
-						text, _ := item["text"].(string)
-						mediaInputs = append(mediaInputs, MediaInput{Type: "input_text", Text: text})
-					case "input_image":
-						// image_url may be string or object with url field
-						var imageUrl string
-						switch v := item["image_url"].(type) {
-						case string:
-							imageUrl = v
-						case map[string]any:
-							if url, ok := v["url"].(string); ok {
-								imageUrl = url
-							}
-						}
-						mediaInputs = append(mediaInputs, MediaInput{Type: "input_image", ImageUrl: imageUrl})
-					case "input_file":
-						// file_url may be string or object with url field
-						var fileUrl string
-						switch v := item["file_url"].(type) {
-						case string:
-							fileUrl = v
-						case map[string]any:
-							if url, ok := v["url"].(string); ok {
-								fileUrl = url
-							}
-						}
-						mediaInputs = append(mediaInputs, MediaInput{Type: "input_file", FileUrl: fileUrl})
 					}
 				}
 			}
@@ -1351,4 +1376,50 @@ func (r *OpenAIResponsesRequest) parseInput(unmarshal func([]byte, any) error) [
 	}
 
 	return mediaInputs
+}
+
+// Messages and tool outputs use the same content parts. Some compatible
+// clients send Chat-style objects in place of the flat Responses fields.
+func parseResponsesContentPart(item map[string]any) (MediaInput, bool) {
+	var media MediaInput
+	media.Type, _ = item["type"].(string)
+	switch media.Type {
+	case "input_text", "output_text":
+		media.Type = "input_text"
+		media.Text, _ = item["text"].(string)
+	case "input_image":
+		media.Detail, _ = item["detail"].(string)
+		media.FileId, _ = item["file_id"].(string)
+		switch image := item["image_url"].(type) {
+		case string:
+			media.ImageUrl = image
+		case map[string]any:
+			media.ImageUrl, _ = image["url"].(string)
+			if media.Detail == "" {
+				media.Detail, _ = image["detail"].(string)
+			}
+		}
+	case "input_file":
+		if item["file_data"] == nil && item["file_url"] == nil && item["file_id"] == nil {
+			item, _ = item["file"].(map[string]any)
+		}
+		media.FileData, _ = item["file_data"].(string)
+		media.FileId, _ = item["file_id"].(string)
+		switch url := item["file_url"].(type) {
+		case string:
+			media.FileUrl = url
+		case map[string]any:
+			media.FileUrl, _ = url["url"].(string)
+		}
+	case "input_audio":
+		if audio, ok := item["input_audio"].(map[string]any); ok {
+			item = audio
+		}
+		data, _ := item["data"].(string)
+		format, _ := item["format"].(string)
+		media.InputAudio = &MessageInputAudio{Data: data, Format: format}
+	default:
+		return MediaInput{}, false
+	}
+	return media, true
 }

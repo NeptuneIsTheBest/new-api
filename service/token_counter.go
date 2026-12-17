@@ -21,7 +21,7 @@ import (
 )
 
 func getImageToken(c *gin.Context, fileMeta *types.FileMeta, model string, stream bool) (int, error) {
-	if fileMeta == nil || fileMeta.Source == nil {
+	if fileMeta == nil || (fileMeta.Source == nil && !fileMeta.ReferenceOnly) {
 		return 0, fmt.Errorf("image_url_is_nil")
 	}
 
@@ -29,7 +29,7 @@ func getImageToken(c *gin.Context, fileMeta *types.FileMeta, model string, strea
 	// Reading the size may download a URL image; operators can turn that off,
 	// and the estimate then assumes a typical image size.
 	measure := constant.GetMediaToken && (stream || constant.GetMediaTokenNotStream)
-	if !measure || !tokenkit.ImageNeedsSize(model, img.Detail) {
+	if fileMeta.ReferenceOnly || !measure || !tokenkit.ImageNeedsSize(model, img.Detail) {
 		return tokenkit.ImageTokens(model, img), nil
 	}
 

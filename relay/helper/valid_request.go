@@ -1,19 +1,24 @@
 package helper
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"mime/multipart"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/samber/lo"
 
 	"github.com/gin-gonic/gin"
@@ -205,28 +210,124 @@ func GetAndValidateResponsesCompactionRequest(c *gin.Context) (*dto.OpenAIRespon
 	return request, nil
 }
 
+// ParseImageEditForm reuses the upload on retries, but never reuses fields
+// from a different body when the stored request has been replaced.
+func ParseImageEditForm(c *gin.Context) (*multipart.Form, error) {
+	const sourceKey = "image_edit_form_source"
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return nil, err
+	}
+	if source, _ := c.Get(sourceKey); source == storage && c.Request.MultipartForm != nil {
+		return c.Request.MultipartForm, nil
+	}
+	form, err := common.ParseMultipartFormReusable(c)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse image edit form request: %w", err)
+	}
+	if previous := c.Request.MultipartForm; previous != nil {
+		_ = previous.RemoveAll()
+	}
+	c.Set(sourceKey, storage)
+	c.Request.MultipartForm = form
+	c.Request.PostForm = form.Value
+	return form, nil
+}
+
+// ImageEditCount reads the single text field the upstream must use for n.
+// Missing, blank and zero counts retain the image API's default of one.
+func ImageEditCount(form *multipart.Form) (int, error) {
+	values := form.Value["n"]
+	if len(values) > 1 || len(form.File["n"]) != 0 {
+		return 0, errors.New("n must be provided once as a text field")
+	}
+	value := strings.TrimSpace(url.Values(form.Value).Get("n"))
+	if value == "" {
+		return 1, nil
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n < 0 || n > dto.MaxImageN {
+		return 0, fmt.Errorf("n must be an integer between 1 and %d", dto.MaxImageN)
+	}
+	return max(n, 1), nil
+}
+
+// ImageEditFiles selects the same files at validation and at encoding. Indexed
+// fields must be ordered numerically, independent of Go's map iteration order.
+func ImageEditFiles(form *multipart.Form, channelType int) []*multipart.FileHeader {
+	for _, name := range []string{"image", "image[]"} {
+		if files := form.File[name]; len(files) > 0 {
+			return files
+		}
+	}
+	if channelType == constant.ChannelTypeReplicate && len(form.File["image_prompt"]) > 0 {
+		return form.File["image_prompt"]
+	}
+	type indexedImage struct {
+		index uint64
+		name  string
+	}
+	var images []indexedImage
+	for name, files := range form.File {
+		part, ok := strings.CutPrefix(name, "image[")
+		if !ok || len(files) == 0 {
+			continue
+		}
+		part, ok = strings.CutSuffix(part, "]")
+		if !ok {
+			continue
+		}
+		if index, err := strconv.ParseUint(part, 10, 64); err == nil {
+			images = append(images, indexedImage{index, name})
+		}
+	}
+	slices.SortFunc(images, func(a, b indexedImage) int {
+		return cmp.Or(cmp.Compare(a.index, b.index), strings.Compare(a.name, b.name))
+	})
+	var files []*multipart.FileHeader
+	for _, image := range images {
+		files = append(files, form.File[image.name]...)
+	}
+	return files
+}
+
+// ValidateImageEditInput allows a text image reference only when VolcEngine
+// converts the edit to a JSON generations request.
+func ValidateImageEditInput(form *multipart.Form, channelType int, passThrough bool) error {
+	image := url.Values(form.Value).Get("image")
+	if channelType == constant.ChannelTypeVolcEngine && !passThrough && strings.TrimSpace(image) != "" {
+		return nil
+	}
+	if len(ImageEditFiles(form, channelType)) == 0 {
+		return errors.New("image is required")
+	}
+	return nil
+}
+
 func GetAndValidOpenAIImageRequest(c *gin.Context, relayMode int) (*dto.ImageRequest, error) {
 	imageRequest := &dto.ImageRequest{}
 
 	switch relayMode {
 	case relayconstant.RelayModeImagesEdits:
-		if strings.Contains(c.Request.Header.Get("Content-Type"), "multipart/form-data") {
-			form, err := common.ParseMultipartFormReusable(c)
+		if strings.EqualFold(c.ContentType(), gin.MIMEMultipartPOSTForm) {
+			form, err := ParseImageEditForm(c)
 			if err != nil {
-				return nil, fmt.Errorf("failed to parse image edit form request: %w", err)
+				return nil, err
 			}
 			formData := url.Values(form.Value)
-			c.Request.MultipartForm = form
-			c.Request.PostForm = formData
 			imageRequest.Prompt = formData.Get("prompt")
 			imageRequest.Model = formData.Get("model")
-			if nValue := strings.TrimSpace(formData.Get("n")); nValue != "" {
-				n, err := strconv.Atoi(nValue)
-				if err != nil || n < 0 || n > dto.MaxImageN {
-					return nil, fmt.Errorf("n must be an integer between 1 and %d", dto.MaxImageN)
-				}
-				imageRequest.N = common.GetPointer(uint(n))
+			if !formData.Has("model") {
+				imageRequest.Model = constant.DefaultOpenAIImageEditModel
 			}
+			if strings.TrimSpace(imageRequest.Model) == "" {
+				return nil, errors.New("model is required")
+			}
+			n, err := ImageEditCount(form)
+			if err != nil {
+				return nil, err
+			}
+			imageRequest.N = common.GetPointer(uint(n))
 			imageRequest.Quality = formData.Get("quality")
 			imageRequest.Size = formData.Get("size")
 			if parameters := formData.Get("parameters"); parameters != "" {
@@ -239,6 +340,12 @@ func GetAndValidOpenAIImageRequest(c *gin.Context, relayMode int) (*dto.ImageReq
 				}
 				imageRequest.Stream = common.GetPointer(stream)
 			}
+			channelType := common.GetContextKeyInt(c, constant.ContextKeyChannelType)
+			settings, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+			passThrough := model_setting.GetGlobalSettings().PassThroughRequestEnabled || settings.PassThroughBodyEnabled
+			if err := ValidateImageEditInput(form, channelType, passThrough); err != nil {
+				return nil, err
+			}
 			if imageValue := formData.Get("image"); imageValue != "" {
 				imageRequest.Image, _ = common.Marshal(imageValue)
 			}
@@ -248,16 +355,15 @@ func GetAndValidOpenAIImageRequest(c *gin.Context, relayMode int) (*dto.ImageReq
 					imageRequest.Quality = "standard"
 				}
 			}
-			if imageRequest.N == nil || *imageRequest.N == 0 {
-				imageRequest.N = common.GetPointer(uint(1))
-			}
-
 			hasWatermark := formData.Has("watermark")
 			if hasWatermark {
 				watermark := formData.Get("watermark") == "true"
 				imageRequest.Watermark = &watermark
 			}
 			break
+		}
+		if c.ContentType() == gin.MIMEJSON {
+			imageRequest.Model = constant.DefaultOpenAIImageEditModel
 		}
 		fallthrough
 	default:
@@ -266,7 +372,7 @@ func GetAndValidOpenAIImageRequest(c *gin.Context, relayMode int) (*dto.ImageReq
 			return nil, err
 		}
 
-		if imageRequest.Model == "" {
+		if strings.TrimSpace(imageRequest.Model) == "" {
 			return nil, errors.New("model is required")
 		}
 

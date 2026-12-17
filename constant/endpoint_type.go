@@ -21,6 +21,9 @@ const (
 	EndpointTypeOpenAIVideo           = types.EndpointTypeOpenAIVideo
 )
 
+// OpenAI image edits accept an omitted or null model. Generations require one.
+const DefaultOpenAIImageEditModel = "gpt-image-2.6-sunburst"
+
 // Model names the distributor assigns to /v1/tools/search and /v1/tools/fetch,
 // whose bodies carry no model. Channels serve the endpoints by listing them.
 const (

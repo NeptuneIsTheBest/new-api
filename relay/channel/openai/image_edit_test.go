@@ -16,8 +16,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestConvertImageEditRequestMultipart verifies that ConvertImageRequest
-// re-serializes multipart image edit requests with all fields (including
+// TestConvertImageEditRequestMultipart verifies that conversion and encoding
+// preserve multipart image edit requests with all fields (including
 // stream) and the file intact, both when the form was already parsed and when
 // it must be re-parsed from the reusable body.
 func TestConvertImageEditRequestMultipart(t *testing.T) {
@@ -61,11 +61,13 @@ func TestConvertImageEditRequestMultipart(t *testing.T) {
 
 		converted, err := (&Adaptor{}).ConvertImageRequest(c, info, request)
 		require.NoError(t, err)
-		convertedBody, ok := converted.(*bytes.Buffer)
+		form, ok := converted.(*ImageEditForm)
 		require.True(t, ok)
+		convertedBody, contentType, err := form.Encode()
+		require.NoError(t, err)
 
-		replayedRequest := httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(convertedBody.Bytes()))
-		replayedRequest.Header.Set("Content-Type", c.Request.Header.Get("Content-Type"))
+		replayedRequest := httptest.NewRequest(http.MethodPost, "/v1/images/edits", convertedBody)
+		replayedRequest.Header.Set("Content-Type", contentType)
 		require.NoError(t, replayedRequest.ParseMultipartForm(32<<20))
 
 		require.Equal(t, "gpt-image-1", replayedRequest.PostForm.Get("model"))

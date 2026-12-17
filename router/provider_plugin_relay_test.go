@@ -1703,7 +1703,7 @@ export function convertRequest(ctx, req) {
   case "base64": return {body: {model: req.model, audio: {"$file": "file", encoding: "base64"}}};
   case "dataUrl": return {body: {model: req.model, audio: {"$file": "file", encoding: "dataUrl"}}};
   case "raw": return {file: "file", path: "/vendor/raw"};
-  case "edit": return {body: {prompt: fields.prompt, model: req.model, images: [{"$file": "image[]", encoding: "dataUrl"}, {"$file": "image[]#1", encoding: "base64"}]}};
+  case "edit": return {body: {prompt: fields.prompt, n: fields.n, model: req.model, images: [{"$file": "image[]", encoding: "dataUrl"}, {"$file": "image[]#1", encoding: "base64"}]}};
   case "two shapes": return {body: "x", file: "file"};
   case "unknown marker": return {body: {audio: {"$file": "nope", encoding: "base64"}}};
   case "incomplete marker": return {body: {audio: {"$file": "file"}}};
@@ -1765,6 +1765,124 @@ func transcriptionVendor(w http.ResponseWriter, _ int, request capturedRequest) 
 }
 
 var speechFile = formFile{field: "file", filename: "speech.wav", contentType: "audio/wav", content: []byte("RIFF\x00\x01\xff\xfeWAVEfmt \x80\x81\x82")}
+
+func TestImageEditRejectsInvalidMultipartBeforeBilling(t *testing.T) {
+	h := newRelayHarness(t)
+	for _, pass := range []bool{false, true} {
+		channel := h.newChannel(constant.ChannelTypeOpenAI, "image-key")
+		channel.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: pass})
+		h.install(t, channel)
+		for _, tc := range []struct {
+			name          string
+			counts, files []string
+			textImage     bool
+		}{
+			{name: "missing image"},
+			{name: "text instead of image upload", textImage: true},
+			{name: "only auxiliary files", files: []string{"mask", "markup"}},
+			{name: "invalid image index", files: []string{"image[x]"}},
+			{name: "duplicate n", counts: []string{"1", "4"}, files: []string{"image"}},
+			{name: "identical n", counts: []string{"1", "1"}, files: []string{"image"}},
+			{name: "file n", files: []string{"image", "n"}},
+		} {
+			t.Run(fmt.Sprintf("%s/pass=%t", tc.name, pass), func(t *testing.T) {
+				var body bytes.Buffer
+				writer := multipart.NewWriter(&body)
+				require.NoError(t, writer.WriteField("model", relayTestModel))
+				require.NoError(t, writer.WriteField("prompt", "edit"))
+				if tc.textImage {
+					require.NoError(t, writer.WriteField("image", "https://example.com/input.png"))
+				}
+				for _, n := range tc.counts {
+					require.NoError(t, writer.WriteField("n", n))
+				}
+				for _, name := range tc.files {
+					part, err := writer.CreateFormFile(name, "input.png")
+					require.NoError(t, err)
+					_, err = io.WriteString(part, "image data")
+					require.NoError(t, err)
+				}
+				require.NoError(t, writer.Close())
+				h.upstream.reset()
+				got := h.send(t, "/v1/images/edits", writer.FormDataContentType(), body.String())
+				assert.Equal(t, http.StatusBadRequest, got.status, got.body)
+				assert.Equal(t, "invalid_request", gjson.Get(got.body, "error.code").String(), got.body)
+				assert.Empty(t, h.upstream.captured())
+				assert.Zero(t, got.quota)
+			})
+		}
+	}
+}
+
+func TestVolcEngineImageEditURL(t *testing.T) {
+	const imageURL = "https://example.com/input.png?size=large&sig=a%2Bb"
+	h := newRelayHarness(t)
+	h.upstream.respond = respondWith(http.StatusOK, gin.MIMEJSON, `{"data":[{"b64_json":"AQ=="}],"usage":{"input_tokens":1000,"output_tokens":100,"total_tokens":1100}}`)
+	settings := model_setting.GetGlobalSettings()
+	previous := settings.PassThroughRequestEnabled
+	t.Cleanup(func() { settings.PassThroughRequestEnabled = previous })
+
+	for _, tc := range []struct {
+		name                    string
+		input                   map[string]string
+		channelPass, globalPass bool
+		wantSuccess             bool
+	}{
+		{name: "URL converted to JSON", input: map[string]string{"image": imageURL}, wantSuccess: true},
+		{name: "missing image"},
+		{name: "blank image", input: map[string]string{"image": " \t "}},
+		{name: "oversized n", input: map[string]string{"image": imageURL, "n": strconv.Itoa(dto.MaxImageN + 1)}},
+		{name: "channel passthrough", input: map[string]string{"image": imageURL}, channelPass: true},
+		{name: "global passthrough", input: map[string]string{"image": imageURL}, globalPass: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings.PassThroughRequestEnabled = tc.globalPass
+			channel := h.newChannel(constant.ChannelTypeVolcEngine, "image-key")
+			channel.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: tc.channelPass})
+			h.install(t, channel)
+			fields := map[string]string{"model": relayTestModel, "prompt": "edit"}
+			maps.Copy(fields, tc.input)
+			contentType, body := multipartRequest(t, fields)
+			h.upstream.reset()
+			got := h.send(t, "/v1/images/edits", contentType, body)
+			requests := h.upstream.captured()
+			if !tc.wantSuccess {
+				assert.Equal(t, http.StatusBadRequest, got.status, got.body)
+				assert.Equal(t, "invalid_request", gjson.Get(got.body, "error.code").String(), got.body)
+				assert.Empty(t, requests)
+				assert.Zero(t, got.quota)
+				return
+			}
+			require.Equal(t, http.StatusOK, got.status, got.body)
+			require.Len(t, requests, 1)
+			assert.Equal(t, "/api/v3/images/generations", requests[0].URL)
+			assert.Equal(t, gin.MIMEJSON, requests[0].Header.Get("Content-Type"))
+			assert.Equal(t, imageURL, gjson.Get(requests[0].Body, "image").String())
+			assert.Positive(t, got.quota)
+		})
+	}
+
+	t.Run("retry on a channel requiring an upload", func(t *testing.T) {
+		settings.PassThroughRequestEnabled = false
+		previousRetry := common.RetryTimes
+		common.RetryTimes = 1
+		t.Cleanup(func() { common.RetryTimes = previousRetry })
+		first := h.newChannel(constant.ChannelTypeVolcEngine, "image-key")
+		first.Priority = common.GetPointer(int64(1))
+		h.install(t, first)
+		require.NoError(t, h.newChannel(constant.ChannelTypeSiliconFlow, "fallback-key").Insert())
+		model.InitChannelCache()
+		h.upstream.reset()
+		h.upstream.respond = respondWith(http.StatusTooManyRequests, gin.MIMEJSON, `{"error":{"message":"busy","type":"rate_limit_error"}}`)
+		contentType, body := multipartRequest(t, map[string]string{"model": relayTestModel, "prompt": "edit", "image": imageURL})
+		got := h.send(t, "/v1/images/edits", contentType, body)
+		assert.Equal(t, http.StatusBadRequest, got.status, got.body)
+		requests := h.upstream.captured()
+		require.Len(t, requests, 1)
+		assert.Equal(t, "/api/v3/images/generations", requests[0].URL)
+		assert.Zero(t, got.quota)
+	})
+}
 
 // A multipart client request reaches a vendor as the form, JSON or file the
 // plugin builds of it, and is billed as on an Advanced Custom channel.
@@ -1859,6 +1977,9 @@ func TestPluginConverterMultipartRequests(t *testing.T) {
 			}
 			_, _ = io.WriteString(w, `{"images":["aW1n"]}`)
 		}
+		override := `{"prompt":"a red hat","n":2}`
+		advanced.ParamOverride = &override
+		provider.ParamOverride = &override
 		harness.install(t, advanced)
 		want := harness.send(t, "/v1/images/edits", contentType, body)
 		require.Equal(t, http.StatusOK, want.status, want.body)
@@ -1870,7 +1991,7 @@ func TestPluginConverterMultipartRequests(t *testing.T) {
 		require.Equal(t, http.StatusOK, got.status, got.body)
 		requests := harness.upstream.captured()
 		require.Len(t, requests, 1)
-		assert.Equal(t, `{"prompt":"a hat","model":"`+relayTestModel+`","images":["data:image/png;base64,`+
+		assert.Equal(t, `{"prompt":"a red hat","n":"2","model":"`+relayTestModel+`","images":["data:image/png;base64,`+
 			base64.StdEncoding.EncodeToString(images[0].content)+`","`+base64.StdEncoding.EncodeToString(images[1].content)+`"]}`, requests[0].Body)
 		assert.Equal(t, normalizedReply(want.body), normalizedReply(got.body))
 		assert.Positive(t, got.quota)

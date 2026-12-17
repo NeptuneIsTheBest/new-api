@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
+	"github.com/QuantumNous/new-api/pkg/wsmanager"
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -79,6 +80,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	var (
 		newAPIError *types.NewAPIError
 		ws          *websocket.Conn
+		clientPing  *wsmanager.KeepAlive
 	)
 
 	if relayFormat == types.RelayFormatOpenAIRealtime {
@@ -89,6 +91,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			return
 		}
 		defer ws.Close()
+		clientPing = wsmanager.StartKeepAlive(c.Request.Context(), ws, helper.PingInterval(c))
+		defer clientPing.Stop()
 	}
 
 	var relayInfo *relaycommon.RelayInfo
@@ -161,6 +165,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = types.NewError(err, types.ErrorCodeGenRelayInfoFailed)
 		return
 	}
+	relayInfo.ClientPing = clientPing
 	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
 
 	defer func() {
@@ -177,9 +182,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 	}()
 
-	generalSettings := operation_setting.GetGeneralSetting()
-	if relayFormat == types.RelayFormatClaude && relayInfo.IsStream && generalSettings.PingIntervalEnabled {
-		stopKeepAlive := helper.StartStreamKeepAlive(c, time.Duration(generalSettings.PingIntervalSeconds)*time.Second)
+	if interval := helper.SSEPingInterval(c, relayInfo); relayInfo.IsStream && interval > 0 {
+		stopKeepAlive := helper.StartStreamKeepAlive(c, interval)
 		defer stopKeepAlive()
 	}
 
@@ -283,6 +287,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
 	// 心跳提交响应头后，最终错误继续通过同一个流返回。
 	status, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+	if format == types.RelayFormatOpenAIImage && status.ResponseFailed() {
+		// The image relay already forwarded the error event and any upstream [DONE].
+		return
+	}
 	if status == nil {
 		status = relaycommon.NewStreamStatus()
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, status)

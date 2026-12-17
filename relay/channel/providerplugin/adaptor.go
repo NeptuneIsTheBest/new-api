@@ -228,12 +228,19 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 	var files map[string]*multipart.FileHeader
 	var err error
 	if formRequest {
-		var form *multipart.Form
-		if form, err = common.ParseMultipartFormReusable(c); err != nil {
-			return nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
+		// The image relay has already mapped the model and applied the
+		// channel's overrides. Re-reading storage would undo those changes.
+		form := c.Request.MultipartForm
+		if info.RelayMode != relayconstant.RelayModeImagesEdits || form == nil {
+			if form, err = common.ParseMultipartFormReusable(c); err != nil {
+				return nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
+			}
+			defer form.RemoveAll()
+			if _, exists := form.Value["model"]; exists {
+				form.Value["model"] = []string{info.UpstreamModelName}
+			}
 		}
-		defer form.RemoveAll()
-		input.Form, files = requestForm(form, info.UpstreamModelName)
+		input.Form, files = requestForm(form)
 	} else if input.Body, err = io.ReadAll(requestBody); err != nil {
 		return nil, err
 	}
@@ -321,13 +328,10 @@ func (a *Adaptor) addTools(tools map[string]int) {
 // requestForm is a multipart client request as convertRequest sees it, with
 // the upstream model in its model field, and its files by reference: the
 // first file of a field is the field name, a later one field#index.
-func requestForm(form *multipart.Form, model string) (*jsplugin.RequestForm, map[string]*multipart.FileHeader) {
+func requestForm(form *multipart.Form) (*jsplugin.RequestForm, map[string]*multipart.FileHeader) {
 	input := &jsplugin.RequestForm{Fields: maps.Clone(form.Value)}
 	if input.Fields == nil {
 		input.Fields = map[string][]string{}
-	}
-	if _, exists := input.Fields["model"]; exists {
-		input.Fields["model"] = []string{model}
 	}
 	files := make(map[string]*multipart.FileHeader)
 	for _, field := range slices.Sorted(maps.Keys(form.File)) {

@@ -1,6 +1,16 @@
 package operation_setting
 
-import "github.com/QuantumNous/new-api/setting/config"
+import (
+	"math"
+	"time"
+
+	"github.com/QuantumNous/new-api/setting/config"
+)
+
+// ValidPingInterval ensures conversion to time.Duration cannot wrap.
+func ValidPingInterval(seconds int) bool {
+	return seconds > 0 && int64(seconds) <= math.MaxInt64/int64(time.Second)
+}
 
 // 额度展示类型
 const (

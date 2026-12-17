@@ -277,6 +277,10 @@ func getModelFromRequest(c *gin.Context) (*ModelRequest, error) {
 	}
 
 	var modelRequest ModelRequest
+	if c.Request.URL.Path == "/v1/images/edits" && c.ContentType() == gin.MIMEMultipartPOSTForm {
+		// A submitted field, including an empty string, replaces this default.
+		modelRequest.Model = constant.DefaultOpenAIImageEditModel
+	}
 	err := common.UnmarshalBodyReusable(c, &modelRequest)
 	if err != nil {
 		return nil, err
@@ -308,8 +312,13 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 	}
 	c.Request.Body = io.NopCloser(storage)
 
+	// Shared image endpoints look up plugin candidates before Distribute.
+	modelName := fields["model"].Value
+	if c.Request.URL.Path == "/v1/images/edits" && fields != nil && (fields["model"].Count == 0 || fields["model"].IsNull) {
+		modelName = constant.DefaultOpenAIImageEditModel
+	}
 	return &ModelRequest{
-		Model: fields["model"].Value,
+		Model: modelName,
 		Group: fields["group"].Value,
 	}, nil
 }
@@ -321,6 +330,15 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 	var err error
 	if modelName := c.GetString("resolved_task_model"); modelName != "" {
 		modelRequest.Model = modelName
+	} else if c.Request.URL.Path == "/v1/images/edits" || c.Request.URL.Path == "/v1/images/generations" {
+		req, err := getModelFromRequest(c)
+		if err != nil {
+			return nil, false, err
+		}
+		if strings.TrimSpace(req.Model) == "" {
+			return nil, false, errors.New(i18n.T(c, i18n.MsgDistributorModelNameRequired))
+		}
+		modelRequest.Model = req.Model
 	} else if strings.Contains(c.Request.URL.Path, "/mj/") {
 		relayMode := relayconstant.Path2RelayModeMidjourney(c.Request.URL.Path)
 		if relayMode == relayconstant.RelayModeMidjourneyTaskFetch ||
@@ -430,18 +448,6 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		modelRequest.Model = constant.DeepSeekSearchModel
 	} else if strings.HasPrefix(c.Request.URL.Path, "/v1/tools/fetch") {
 		modelRequest.Model = constant.DeepSeekFetchModel
-	}
-	if strings.HasPrefix(c.Request.URL.Path, "/v1/images/generations") {
-		modelRequest.Model = common.GetStringIfEmpty(modelRequest.Model, "dall-e")
-	} else if strings.HasPrefix(c.Request.URL.Path, "/v1/images/edits") {
-		//modelRequest.Model = common.GetStringIfEmpty(c.PostForm("model"), "gpt-image-1")
-		contentType := c.ContentType()
-		if slices.Contains([]string{gin.MIMEPOSTForm, gin.MIMEMultipartPOSTForm}, contentType) {
-			req, err := getModelFromRequest(c)
-			if err == nil && req.Model != "" {
-				modelRequest.Model = req.Model
-			}
-		}
 	}
 	if strings.HasPrefix(c.Request.URL.Path, "/v1/audio") {
 		relayMode := relayconstant.RelayModeAudioSpeech

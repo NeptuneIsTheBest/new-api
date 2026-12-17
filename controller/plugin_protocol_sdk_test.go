@@ -15,10 +15,10 @@ import (
 	builtinplugins "github.com/QuantumNous/new-api/plugins"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/gin-gonic/gin"
-	"github.com/openai/openai-go"
-	"github.com/openai/openai-go/option"
-	"github.com/openai/openai-go/responses"
-	"github.com/openai/openai-go/shared"
+	"github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/option"
+	"github.com/openai/openai-go/v4/responses"
+	"github.com/openai/openai-go/v4/shared"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -56,13 +56,7 @@ func TestTaskPluginResponsesNonStreamDecodesWithOfficialGoSDK(t *testing.T) {
 			Status:   model.TaskStatusSuccess,
 		}, true, nil
 	}
-	server := newPluginProtocolSDKTestServer(t, pinned, deps)
-	defer server.Close()
-	client := openai.NewClient(
-		option.WithAPIKey("test-key"),
-		option.WithBaseURL(server.URL+"/v1/"),
-		option.WithMaxRetries(0),
-	)
+	client := newPluginProtocolSDKTestClient(t, pinned, deps)
 	requestContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -102,13 +96,7 @@ func TestTaskPluginResponsesStreamDecodesWithOfficialGoSDK(t *testing.T) {
 			Status:   model.TaskStatusSuccess,
 		}, true, nil
 	}
-	server := newPluginProtocolSDKTestServer(t, pinned, deps)
-	defer server.Close()
-	client := openai.NewClient(
-		option.WithAPIKey("test-key"),
-		option.WithBaseURL(server.URL+"/v1/"),
-		option.WithMaxRetries(0),
-	)
+	client := newPluginProtocolSDKTestClient(t, pinned, deps)
 	requestContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -148,13 +136,7 @@ func TestTaskPluginResponsesStreamDecodesWithOfficialGoSDK(t *testing.T) {
 
 func TestBuiltInKlingResponsesNonStreamDecodesWithOfficialGoSDK(t *testing.T) {
 	pinned, deps := builtInKlingProtocolSDKFixture(t, "task_kling_sdk_final")
-	server := newPluginProtocolSDKTestServer(t, pinned, deps)
-	defer server.Close()
-	client := openai.NewClient(
-		option.WithAPIKey("test-key"),
-		option.WithBaseURL(server.URL+"/v1/"),
-		option.WithMaxRetries(0),
-	)
+	client := newPluginProtocolSDKTestClient(t, pinned, deps)
 	requestContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -176,13 +158,7 @@ func TestBuiltInKlingResponsesNonStreamDecodesWithOfficialGoSDK(t *testing.T) {
 
 func TestBuiltInKlingResponsesStreamDecodesWithOfficialGoSDK(t *testing.T) {
 	pinned, deps := builtInKlingProtocolSDKFixture(t, "task_kling_sdk_stream")
-	server := newPluginProtocolSDKTestServer(t, pinned, deps)
-	defer server.Close()
-	client := openai.NewClient(
-		option.WithAPIKey("test-key"),
-		option.WithBaseURL(server.URL+"/v1/"),
-		option.WithMaxRetries(0),
-	)
+	client := newPluginProtocolSDKTestClient(t, pinned, deps)
 	requestContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -265,13 +241,13 @@ func builtInKlingProtocolSDKFixture(t *testing.T, taskID string) (pluginruntime.
 	return pinned, deps
 }
 
-func newPluginProtocolSDKTestServer(
+func newPluginProtocolSDKTestClient(
 	t *testing.T,
 	pinned pluginruntime.PinnedEndpoint,
 	deps pluginProtocolBridgeDeps,
-) *httptest.Server {
+) openai.Client {
 	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.Method != http.MethodPost || request.URL.Path != "/v1/responses" {
 			http.NotFound(writer, request)
 			return
@@ -302,4 +278,11 @@ func newPluginProtocolSDKTestServer(
 		})
 		serveTaskPluginProtocol(c, pinned, deps)
 	}))
+	t.Cleanup(server.Close)
+	return openai.NewClient(
+		option.WithAPIKey("test-key"),
+		option.WithBaseURL(server.URL+"/v1/"),
+		option.WithHTTPClient(server.Client()),
+		option.WithMaxRetries(0),
+	)
 }

@@ -292,6 +292,9 @@ type responsesWSSession struct {
 	workers        sync.WaitGroup
 	closeOnce      sync.Once
 
+	pingInterval       time.Duration
+	clientPing         *wsmanager.KeepAlive
+	targetPing         *wsmanager.KeepAlive
 	clientWriteMu      sync.Mutex
 	targetWriteMu      sync.Mutex
 	connectionMu       sync.Mutex
@@ -347,12 +350,20 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
 		maxMB = 128
 	}
 	client.SetReadLimit(int64(maxMB) << 20)
+	s.pingInterval = helper.PingInterval(c)
+	s.clientPing = wsmanager.StartKeepAlive(ctx, client, s.pingInterval)
 	s.maxQueuedBytes = int64(maxMB) << 20
+	stopOnCancel := context.AfterFunc(c.Request.Context(), func() {
+		s.shutdown(websocket.CloseGoingAway, "")
+	})
 	defer func() {
+		stopOnCancel()
 		// Unless an earlier shutdown ended the read, the client closed or left.
 		// Gorilla already answered a client close frame, so this tells the upstream.
 		s.shutdown(websocket.CloseNormalClosure, "")
 		s.workers.Wait()
+		s.clientPing.Stop()
+		s.targetPing.Stop()
 	}()
 
 	for {
@@ -360,6 +371,7 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
 		if err != nil {
 			return nil
 		}
+		s.clientPing.Activity()
 		envelope, streamID, err := parseResponsesWSEnvelope(message)
 		eventType := envelope.Type
 		if err != nil {
@@ -1603,6 +1615,7 @@ func (s *responsesWSSession) startTargetReader(target *websocket.Conn) {
 				s.shutdown(code, "upstream connection closed")
 				return
 			}
+			s.targetPing.Activity()
 			eventType := ojson.GetBytesNoCopy(body, "type").Str
 			interruptAck := eventType == "response.interrupt.accepted" || eventType == "response.interrupt.failed"
 			if (interruptAck || eventType == "error") && s.handleInterruptEvent(incoming, interruptAck) {
@@ -1670,6 +1683,7 @@ func (s *responsesWSSession) setTarget(target *websocket.Conn) bool {
 		return false
 	}
 	s.target = target
+	s.targetPing = wsmanager.StartKeepAlive(s.ctx, target, s.pingInterval)
 	return true
 }
 
@@ -1683,7 +1697,7 @@ func (s *responsesWSSession) writeTarget(kind int, message []byte) error {
 	if err := target.SetWriteDeadline(time.Now().Add(responsesWSWriteTimeout)); err != nil {
 		return err
 	}
-	return target.WriteMessage(kind, message)
+	return s.targetPing.WriteMessage(target, kind, message)
 }
 
 func (s *responsesWSSession) writeClient(response *responsesWSResponse, frame responsesWSMessage) error {
@@ -1709,7 +1723,7 @@ func (s *responsesWSSession) writeClient(response *responsesWSResponse, frame re
 	if err := s.client.SetWriteDeadline(s.clientWriteBudget.Deadline(time.Now(), len(frame.body))); err != nil {
 		return err
 	}
-	if err := s.client.WriteMessage(frame.kind, frame.body); err != nil {
+	if err := s.clientPing.WriteMessage(s.client, frame.kind, frame.body); err != nil {
 		return err
 	}
 	if numbered {

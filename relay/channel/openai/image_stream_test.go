@@ -10,11 +10,13 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -43,6 +45,10 @@ func TestImageExpressionUsesCompletedCountAndProtectsAbortedStreams(t *testing.T
 	oldTimeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 30
 	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	const completed = `data: {"type":"image_generation.completed","b64_json":"first"}` + "\n\n"
+	const malformedUsage = `data: {"type":"image_edit.completed","b64_json":"first","usage":{"output_tokens":"invalid"}}` + "\n\n"
+	const failed = `data: {"type":"error","message":"first image failed"}` + "\n\n"
+	const done = "data: [DONE]\n\n"
 	for _, tc := range []struct {
 		name, body      string
 		stream, abort   bool
@@ -53,8 +59,12 @@ func TestImageExpressionUsesCompletedCountAndProtectsAbortedStreams(t *testing.T
 		{"empty response retains request", `{"data":[]}`, false, false, 3, 3},
 		{"JSON object data counts one image", `{"data":{"url":"https://example.com/a.png","b64_json":"first"}}`, false, false, 3, 1},
 		{"JSON wrapped as SSE counts object data once", `{"data":{"b64_json":"first"}}`, true, false, 3, 1},
-		{"completed stream refunds missing images", "data: {\"type\":\"image_generation.completed\",\"b64_json\":\"first\"}\n\ndata: [DONE]\n\n", true, false, 3, 1},
-		{"client abort cannot reduce count", "data: {\"type\":\"image_generation.completed\",\"b64_json\":\"first\"}\n\n", true, true, 3, 3},
+		{"completed stream refunds missing images", completed + done, true, false, 3, 1},
+		{"error after a completion bills one image", completed + failed + done, true, false, 2, 1},
+		{"error before a completion still bills the image", failed + completed + done, true, false, 2, 1},
+		{"malformed usage cannot hide a completion before an error", malformedUsage + failed, true, false, 2, 1},
+		{"client abort cannot reduce count", completed, true, true, 3, 3},
+		{"client abort after an error cannot trigger a refund", failed, true, true, 2, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			contentType := "application/json"
@@ -150,7 +160,7 @@ func TestOpenaiImageDoResponseUsesInfoIsStream(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	t.Cleanup(func() { gin.SetMode(oldMode) })
 
-	body := `{"created":1710000000,"data":[{"b64_json":"image"}]}`
+	body := `{"created":1710000000,"size":"","quality":null,"data":[{"b64_json":"image"}]}`
 
 	t.Run("non-stream response stays JSON", func(t *testing.T) {
 		c, recorder, resp, info := newImageTestContext(t, body, "application/json", false)
@@ -171,8 +181,12 @@ func TestOpenaiImageDoResponseUsesInfoIsStream(t *testing.T) {
 
 		require.Nil(t, err)
 		require.NotNil(t, usage)
-		require.Contains(t, recorder.Body.String(), `event: image_generation.completed`)
-		require.Contains(t, recorder.Body.String(), `data: [DONE]`)
+		frame, done, ok := strings.Cut(recorder.Body.String(), "\n\n")
+		require.True(t, ok)
+		assert.Equal(t, "data: [DONE]\n\n", done)
+		data, ok := strings.CutPrefix(frame, "event: image_generation.completed\ndata: ")
+		require.True(t, ok)
+		assert.JSONEq(t, `{"type":"image_generation.completed","created_at":1710000000,"b64_json":"image"}`, data)
 	})
 }
 
@@ -193,6 +207,8 @@ func TestOpenaiImageStreamHandlerForwardsSSEAndUsage(t *testing.T) {
 		`event: image_generation.partial_image`,
 		`data: {"type":"image_generation.partial_image","b64_json":"partial"}`,
 		``,
+		`data: {"error":null,"message":"processing"}`,
+		``,
 		`data: {"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7,"input_tokens_details":{"image_tokens":2,"text_tokens":1}}}`,
 		``,
 		`data: [DONE]`,
@@ -205,6 +221,7 @@ func TestOpenaiImageStreamHandlerForwardsSSEAndUsage(t *testing.T) {
 
 	usage, err := OpenaiImageStreamHandler(c, info, resp)
 	require.Nil(t, err)
+	assert.False(t, info.StreamStatus.HasErrors())
 	require.Equal(t, 3, usage.PromptTokens)
 	require.Equal(t, 4, usage.CompletionTokens)
 	require.Equal(t, 7, usage.TotalTokens)
@@ -399,29 +416,63 @@ func TestOpenaiImageStreamHandlerWrapsJSONResponse(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	t.Cleanup(func() { gin.SetMode(oldMode) })
 
-	body := `{"created":1710000000,"data":[{"b64_json":"first","revised_prompt":"draw a cat"},{"b64_json":"second"}],"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7,"input_tokens_details":{"image_tokens":2,"text_tokens":1}}}`
+	body := `{
+		"created":1710000000,
+		"data":[{"b64_json":"first","revised_prompt":"draw a cat"},{"b64_json":"second"}],
+		"size":"1536x1024","quality":"high","background":"transparent","output_format":"webp",
+		"model":"gpt-image-2-2026-04-21","safety_identifier":"private",
+		"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7,"input_tokens_details":{"image_tokens":2,"text_tokens":1}}
+	}`
 
-	c, recorder, resp, info := newImageTestContext(t, body, "application/json", true)
-	info.PriceData.UsePrice = true
-	info.PriceData.AddOtherRatio("n", 3)
+	for _, tc := range []struct {
+		path, event string
+	}{
+		{"/v1/images/generations", "image_generation.completed"},
+		{"/v1/images/edits", "image_edit.completed"},
+	} {
+		t.Run(tc.event, func(t *testing.T) {
+			c, recorder, resp, info := newImageTestContext(t, body, "application/json", true)
+			c.Request.URL.Path = tc.path
+			info.RelayMode = relayconstant.Path2RelayMode(tc.path)
+			info.PriceData.UsePrice = true
+			info.PriceData.AddOtherRatio("n", 3)
 
-	usage, err := OpenaiImageStreamHandler(c, info, resp)
-	require.Nil(t, err)
-	require.Equal(t, 3, usage.PromptTokens)
-	require.Equal(t, 4, usage.CompletionTokens)
-	require.Equal(t, 7, usage.TotalTokens)
-	require.Equal(t, 2, usage.PromptTokensDetails.ImageTokens)
-	require.Equal(t, 1, usage.PromptTokensDetails.TextTokens)
-	require.Equal(t, "text/event-stream", recorder.Header().Get("Content-Type"))
-	require.Empty(t, recorder.Header().Get("Content-Length"))
-	require.Contains(t, recorder.Body.String(), `event: image_generation.completed`)
-	require.Contains(t, recorder.Body.String(), `"type":"image_generation.completed"`)
-	require.Contains(t, recorder.Body.String(), `"b64_json":"first"`)
-	require.Contains(t, recorder.Body.String(), `"b64_json":"second"`)
-	require.Contains(t, recorder.Body.String(), `"revised_prompt":"draw a cat"`)
-	require.Contains(t, recorder.Body.String(), `data: [DONE]`)
-	require.Equal(t, 2, strings.Count(recorder.Body.String(), `event: image_generation.completed`))
-	require.Equal(t, 2.0, info.PriceData.OtherRatios()["n"])
+			usage, err := OpenaiImageStreamHandler(c, info, resp)
+			require.Nil(t, err)
+			require.NotNil(t, usage)
+			assert.Equal(t, 3, usage.PromptTokens)
+			assert.Equal(t, 4, usage.CompletionTokens)
+			assert.Equal(t, 7, usage.TotalTokens)
+			assert.Equal(t, 2, usage.PromptTokensDetails.ImageTokens)
+			assert.Equal(t, 1, usage.PromptTokensDetails.TextTokens)
+			assert.Equal(t, "text/event-stream", recorder.Header().Get("Content-Type"))
+			assert.Empty(t, recorder.Header().Get("Content-Length"))
+			assert.Equal(t, 2.0, info.PriceData.OtherRatios()["n"])
+
+			frames := strings.Split(strings.TrimSuffix(recorder.Body.String(), "\n\n"), "\n\n")
+			require.Len(t, frames, 3)
+			assert.Equal(t, "data: [DONE]", frames[2])
+			for i, image := range []string{"first", "second"} {
+				header, data, ok := strings.Cut(frames[i], "\ndata: ")
+				require.True(t, ok)
+				assert.Equal(t, "event: "+tc.event, header)
+				var payload map[string]any
+				require.NoError(t, common.UnmarshalJsonStr(data, &payload))
+				assert.Equal(t, tc.event, payload["type"])
+				assert.Equal(t, float64(1710000000), payload["created_at"])
+				assert.Equal(t, "1536x1024", payload["size"])
+				assert.Equal(t, "high", payload["quality"])
+				assert.Equal(t, "transparent", payload["background"])
+				assert.Equal(t, "webp", payload["output_format"])
+				assert.Equal(t, "gpt-image-2-2026-04-21", payload["model"])
+				assert.NotContains(t, payload, "safety_identifier")
+				assert.Equal(t, image, payload["b64_json"])
+				assert.Contains(t, payload, "usage")
+			}
+			assert.Contains(t, frames[0], `"revised_prompt":"draw a cat"`)
+			assert.NotContains(t, frames[1], "revised_prompt")
+		})
+	}
 }
 
 func TestOpenaiImageHandlerUsesPositiveActualCountForFixedPrice(t *testing.T) {
@@ -594,9 +645,7 @@ func TestOpenaiImageHandlersReturnJSONError(t *testing.T) {
 	})
 }
 
-// TestOpenaiImageStreamHandlerRecordsUpstreamErrorEvent verifies that an error
-// event inside the SSE stream is recorded as a soft error while the payload is
-// still forwarded to the client.
+// A preview or reported usage cannot turn a failed stream into a billable image.
 func TestOpenaiImageStreamHandlerRecordsUpstreamErrorEvent(t *testing.T) {
 	oldMode := gin.Mode()
 	gin.SetMode(gin.TestMode)
@@ -606,28 +655,42 @@ func TestOpenaiImageStreamHandlerRecordsUpstreamErrorEvent(t *testing.T) {
 	constant.StreamingTimeout = 30
 	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
 
-	body := strings.Join([]string{
-		`event: image_generation.partial_image`,
-		`data: {"type":"image_generation.partial_image","b64_json":"partial"}`,
-		``,
-		`event: error`,
-		`data: {"type":"upstream_error","error":{"message":"stream error: stream ID 77; INTERNAL_ERROR; received from peer"}}`,
-		``,
-	}, "\n")
+	const preview = `data: {"type":"image_generation.partial_image","b64_json":"partial"}` + "\n\n"
+	for _, tc := range []struct {
+		name, prefix, payload, message string
+		end                            relaycommon.StreamEndReason
+	}{
+		{"error only", "", `{"type":"error","message":"failed"}`, "failed", relaycommon.StreamEndReasonDone},
+		{"string error", "", `{"error":"generation failed"}`, "generation failed", relaycommon.StreamEndReasonEOF},
+		{"preview then error", preview, `{"type":"upstream_error","error":{"message":"stream ID 77; INTERNAL_ERROR"}}`, "INTERNAL_ERROR", relaycommon.StreamEndReasonEOF},
+		{"error with usage", "", `{"error":{"message":"failed"},"usage":{"input_tokens":3,"output_tokens":4}}`, "failed", relaycommon.StreamEndReasonDone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := tc.prefix + "event: error\ndata: " + tc.payload + "\n\n"
+			if tc.end == relaycommon.StreamEndReasonDone {
+				body += "data: [DONE]\n\n"
+			}
+			c, recorder, resp, info := newImageTestContext(t, body, "text/event-stream", true)
+			info.PriceData.UsePrice = true
+			info.PriceData.AddOtherRatio("n", 2)
 
-	c, recorder, resp, info := newImageTestContext(t, body, "text/event-stream", true)
+			usage, err := OpenaiImageStreamHandler(c, info, resp)
 
-	usage, err := OpenaiImageStreamHandler(c, info, resp)
-	require.Nil(t, err)
-	require.NotNil(t, usage)
-	require.NotNil(t, info.StreamStatus)
-	require.Equal(t, relaycommon.StreamEndReasonEOF, info.StreamStatus.EndReason)
-	require.True(t, info.StreamStatus.HasErrors())
-	require.Equal(t, 1, info.StreamStatus.TotalErrorCount())
-	require.Contains(t, info.StreamStatus.Errors[0].Message, "INTERNAL_ERROR")
-	// The scanner strips the upstream "event: error" line; the event name is
-	// rebuilt from the JSON "type" field (upstream_error). The error message
-	// is still forwarded in the data: payload (stream ID 77).
-	require.Contains(t, recorder.Body.String(), `event: upstream_error`)
-	require.Contains(t, recorder.Body.String(), `stream ID 77`)
+			require.NotNil(t, err)
+			assert.Nil(t, usage)
+			assert.True(t, types.IsSkipRetryError(err))
+			require.NotNil(t, info.StreamStatus)
+			assert.True(t, info.StreamStatus.ResponseFailed())
+			assert.Equal(t, tc.end, info.StreamStatus.EndReason)
+			require.Len(t, info.StreamStatus.Errors, 1)
+			assert.Contains(t, info.StreamStatus.Errors[0].Message, tc.message)
+			out := recorder.Body.String()
+			assert.Equal(t, 1, strings.Count(out, "data: "+tc.payload))
+			assert.Equal(t, strings.Count(body, "[DONE]"), strings.Count(out, "[DONE]"))
+			if tc.prefix != "" {
+				assert.Contains(t, out, preview)
+				assert.Contains(t, out, "event: upstream_error\n")
+			}
+		})
+	}
 }

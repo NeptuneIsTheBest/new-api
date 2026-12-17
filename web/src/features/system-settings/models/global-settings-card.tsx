@@ -48,6 +48,10 @@ import {
 import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useUpdateOption } from '../hooks/use-update-option'
+import {
+  positiveIntegerSchema,
+  safeNumberFieldProps,
+} from '../utils/numeric-field'
 
 const thinkingBlacklistExample = JSON.stringify(
   ['moonshotai/kimi-k2-thinking', 'kimi-k2-thinking', 're:.*@sha256:.*'],
@@ -95,7 +99,7 @@ const schema = z.object({
   }),
   general_setting: z.object({
     ping_interval_enabled: z.boolean(),
-    ping_interval_seconds: z.coerce.number().min(1),
+    ping_interval_seconds: positiveIntegerSchema('Enter a positive integer'),
   }),
 })
 
@@ -327,7 +331,7 @@ export function GlobalSettingsCard({ defaultValues }: GlobalSettingsCardProps) {
                   <FormLabel>{t('Keep-alive Ping')}</FormLabel>
                   <FormDescription>
                     {t(
-                      'Periodically send ping frames to keep streaming connections active.'
+                      'Send comments to idle SSE clients and Ping frames to idle WebSocket clients and upstream servers.'
                     )}
                   </FormDescription>
                 </SettingsSwitchContent>
@@ -351,22 +355,15 @@ export function GlobalSettingsCard({ defaultValues }: GlobalSettingsCardProps) {
                   <Input
                     type='number'
                     min={1}
+                    step={1}
                     disabled={!pingEnabled}
                     className='w-24'
-                    value={
-                      field.value === undefined || field.value === null
-                        ? ''
-                        : String(field.value)
-                    }
-                    onChange={(event) => field.onChange(event.target.value)}
-                    onBlur={field.onBlur}
-                    name={field.name}
-                    ref={field.ref}
+                    {...safeNumberFieldProps(field)}
                   />
                 </FormControl>
                 <FormDescription>
                   {t(
-                    'Recommended to keep this high to avoid upstream throttling.'
+                    'Send a heartbeat after each idle interval. Traffic restarts the timer for that connection.'
                   )}
                 </FormDescription>
                 <FormMessage />

@@ -178,7 +178,7 @@ func TestCountRequestTokenMediaLoading(t *testing.T) {
 		})
 	}
 
-	t.Run("Responses estimates own cached file URLs", func(t *testing.T) {
+	t.Run("Responses media estimates and URL caching", func(t *testing.T) {
 		constant.GetMediaToken = true
 		var downloads atomic.Int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -194,6 +194,19 @@ func TestCountRequestTokenMediaLoading(t *testing.T) {
 		common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-4o")
 		t.Cleanup(func() { CleanupFileSources(c) })
 		info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAIResponses, IsStream: true}
+
+		// Even a URL-shaped file_id is opaque. The low-detail URL also needs no download.
+		mixed := dto.OpenAIResponsesRequest{Input: []byte(`[{"role":"user","content":[
+			{"type":"input_image","image_url":"` + server.URL + `","detail":"low"},
+			{"type":"input_image","file_id":"` + server.URL + `","detail":"high"},
+			{"type":"input_file","file_data":"data:application/pdf;base64,JVBERg=="},
+			{"type":"input_file","file_id":"file-1"},
+			{"type":"input_audio","input_audio":{"data":"AQI=","format":"wav"}}
+		]}]`)}
+		tokens, err := CountRequestToken(c, mixed.GetTokenCountMeta(), info)
+		require.NoError(t, err)
+		assert.Equal(t, 85+765+2*4096+256, tokens)
+		assert.Zero(t, downloads.Load())
 
 		for _, part := range []string{
 			`{"type":"input_file","file_url":"` + server.URL + `"}`,

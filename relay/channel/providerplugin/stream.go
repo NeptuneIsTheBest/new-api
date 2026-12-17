@@ -18,7 +18,6 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -45,7 +44,7 @@ type streamConverter struct {
 	session *websocket.Conn
 	// clientStream is set for a streaming client, which gets events.
 	clientStream bool
-	disablePing  bool
+	pingInterval time.Duration
 	pending      bytes.Buffer
 	done         bool
 	// chunked is set once the plugin returned chunks, body once it returned
@@ -76,7 +75,7 @@ func (a *Adaptor) newStreamConverter(c *gin.Context, info *relaycommon.RelayInfo
 		upstream:     upstream,
 		session:      session,
 		clientStream: info.IsStream,
-		disablePing:  info.DisablePing,
+		pingInterval: helper.SSEPingInterval(c, info),
 	}
 }
 
@@ -98,8 +97,8 @@ func (s *streamConverter) streamSource(resp *http.Response) eventSource {
 // while the upstream headers are awaited.
 func (s *streamConverter) respond(c *gin.Context, header http.Header) (*http.Response, error) {
 	stopPinger := func() {}
-	if generalSettings := operation_setting.GetGeneralSetting(); s.clientStream && generalSettings.PingIntervalEnabled && !s.disablePing {
-		stopPinger = helper.StartStreamKeepAlive(c, time.Duration(generalSettings.PingIntervalSeconds)*time.Second)
+	if s.clientStream && s.pingInterval > 0 {
+		stopPinger = helper.StartStreamKeepAlive(c, s.pingInterval)
 	}
 	upstreamErr, err := s.prime(time.Duration(constant.StreamingTimeout) * time.Second)
 	stopPinger()

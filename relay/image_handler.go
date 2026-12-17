@@ -1,17 +1,19 @@
 package relay
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -33,6 +35,12 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 	info.InitChannelMeta(c)
 	info.BillingImageCount = nil
 	info.ImageRequestCount = 0
+	multipartBody := strings.EqualFold(c.ContentType(), gin.MIMEMultipartPOSTForm)
+	if multipartBody {
+		info.RuntimeHeadersOverride = nil
+		info.UseRuntimeHeadersOverride = false
+		info.ParamOverrideAudit = nil
+	}
 
 	imageReq, ok := info.Request.(*dto.ImageRequest)
 	if !ok {
@@ -66,7 +74,26 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 	}
 	validateQuantity := false
 
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
+	passThrough := model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled
+	// Check the stored form for passthrough and recheck text images against
+	// this attempt's channel, which can change on retry.
+	if multipartBody && info.RelayMode == relayconstant.RelayModeImagesEdits && (passThrough || len(request.Image) > 0) {
+		form, err := helper.ParseImageEditForm(c)
+		if err != nil {
+			return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+		if err := helper.ValidateImageEditInput(form, info.ChannelType, passThrough); err != nil {
+			return types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+		if passThrough {
+			imageCount, err = helper.ImageEditCount(form)
+			if err != nil {
+				return types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+			}
+		}
+	}
+
+	if passThrough {
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
@@ -74,7 +101,7 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		if newAPIError = requestplugin.PassThrough(c, info, storage); newAPIError != nil {
 			return newAPIError
 		}
-		if !strings.Contains(c.Request.Header.Get("Content-Type"), "multipart/form-data") {
+		if !multipartBody {
 			counter, countsOwnMember := adaptor.(outboundImageCounter)
 			switch {
 			case countsOwnMember:
@@ -114,6 +141,9 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		}
 		requestBody = common.NewReplayableBodyReader(storage)
 	} else {
+		if !info.ChannelOtherSettings.AllowSafetyIdentifier {
+			request.SafetyIdentifier = nil
+		}
 		convertedRequest, err := adaptor.ConvertImageRequest(c, info, *request)
 		if err != nil {
 			// An adaptor that already classified its rejection (status code
@@ -127,12 +157,35 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		}
 		relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
 
-		switch convertedRequest.(type) {
-		case *bytes.Buffer:
+		switch form := convertedRequest.(type) {
+		case *openai.ImageEditForm:
 			if newAPIError = requestplugin.PassThrough(c, info, nil); newAPIError != nil {
 				return newAPIError
 			}
-			requestBody = convertedRequest.(io.Reader)
+			if len(info.ParamOverride) > 0 {
+				if err := form.ApplyParamOverride(info, imageCount); err != nil {
+					return newAPIErrorFromParamOverride(err)
+				}
+			}
+			imageCount, err = helper.ImageEditCount(&form.Form)
+			if err != nil {
+				return types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+			}
+			if _, present := form.Value["n"]; present {
+				form.Value["n"] = []string{strconv.Itoa(imageCount)}
+			}
+			requestBody, info.ImageEditContentType, err = form.Encode()
+			if err != nil {
+				return newConvertRequestFailedError(c, info, err)
+			}
+			if info.ApiType == constant.APITypeProviderPlugin {
+				// Provider converters read the overridden fields by reference.
+				original := c.Request
+				defer func() { c.Request = original }()
+				c.Request = original.WithContext(original.Context())
+				c.Request.MultipartForm = &form.Form
+				c.Request.PostForm = form.Value
+			}
 		default:
 			jsonData, err = common.Marshal(convertedRequest)
 			if err != nil {

@@ -30,6 +30,7 @@ type ImageRequest struct {
 	ResponseFormat    string          `json:"response_format,omitempty"`
 	Style             json.RawMessage `json:"style,omitempty"`
 	User              json.RawMessage `json:"user,omitempty"`
+	SafetyIdentifier  json.RawMessage `json:"safety_identifier,omitempty"`
 	ExtraFields       json.RawMessage `json:"extra_fields,omitempty"`
 	Background        json.RawMessage `json:"background,omitempty"`
 	Moderation        json.RawMessage `json:"moderation,omitempty"`
@@ -89,6 +90,11 @@ func (i *ImageRequest) UnmarshalJSON(data []byte) error {
 	// 再正常解析已定义字段
 	type Alias ImageRequest
 	var known Alias
+	// Only an object can inherit the caller's edit default. A null body
+	// must still fail validation even though {"model":null} is valid.
+	if rawMap != nil {
+		known.Model = i.Model
+	}
 	if err := kitutil.Unmarshal(data, &known); err != nil {
 		return err
 	}

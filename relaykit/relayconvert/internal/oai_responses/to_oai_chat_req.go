@@ -122,15 +122,29 @@ func ResponsesRequestToChatCompletionsRequest(ctx context.Context, req *dto.Open
 }
 
 func validateResponsesRequestUnsupportedFields(req *dto.OpenAIResponsesRequest, target types.RelayFormat) error {
+	var diagnostics []types.ConversionDiagnostic
 	if rawJSONPresent(req.Image) {
-		return &types.ConversionLossError{Diagnostics: []types.ConversionDiagnostic{{
+		diagnostics = append(diagnostics, types.ConversionDiagnostic{
 			Code:     "unsupported_image_options",
 			Path:     "image",
 			Message:  "image context compression requires a native Responses upstream",
 			Severity: types.ConversionDiagnosticError,
 			From:     types.RelayFormatOpenAIResponses,
 			To:       target,
-		}}}
+		})
+	}
+	if rawJSONPresent(req.StorageRouting) {
+		diagnostics = append(diagnostics, types.ConversionDiagnostic{
+			Code:     "unsupported_storage_routing",
+			Path:     "storage_routing",
+			Message:  "storage routing requires a native Responses upstream",
+			Severity: types.ConversionDiagnosticError,
+			From:     types.RelayFormatOpenAIResponses,
+			To:       target,
+		})
+	}
+	if len(diagnostics) > 0 {
+		return &types.ConversionLossError{Diagnostics: diagnostics}
 	}
 	unsupported := make([]string, 0, 4)
 	if rawJSONPresent(req.Conversation) {

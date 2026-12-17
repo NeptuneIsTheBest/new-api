@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -19,7 +20,8 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
-	"github.com/openai/openai-go/packages/ssestream"
+	"github.com/openai/openai-go/v4/packages/ssestream"
+	"github.com/openai/openai-go/v4/responses"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -300,6 +302,59 @@ func TestResponseChunkDataMultiline(t *testing.T) {
 	assert.Equal(t, "private, no-store", response.Header.Get("Cache-Control"))
 }
 
+func TestResponsesStreamWithPingsDecodesWithOfficialGoSDK(t *testing.T) {
+	const created = `{"type":"response.created","sequence_number":0,"response":{"id":"resp_1","status":"in_progress"}}`
+	const first = `{"type":"response.output_text.delta","sequence_number":1,"delta":"hel"}`
+	const second = `{"type":"response.output_text.delta","sequence_number":2,"delta":"lo"}`
+	const completed = `{"type":"response.completed","sequence_number":3,"response":{"id":"resp_1","status":"completed"}}`
+
+	for _, tc := range []struct {
+		name          string
+		leadingPings  int
+		betweenDeltas bool
+	}{
+		{name: "no pings"},
+		{name: "ping before response.created", leadingPings: 1},
+		{name: "consecutive pings and ping between deltas", leadingPings: 2, betweenDeltas: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			SetEventStreamHeaders(c)
+			for range tc.leadingPings {
+				require.NoError(t, PingData(c))
+			}
+			require.NoError(t, ResponseChunkData(c, dto.ResponsesStreamResponse{Type: "response.created"}, created))
+			delta := dto.ResponsesStreamResponse{Type: "response.output_text.delta"}
+			require.NoError(t, ResponseChunkData(c, delta, first))
+			if tc.betweenDeltas {
+				require.NoError(t, PingData(c))
+			}
+			require.NoError(t, ResponseChunkData(c, delta, second))
+			require.NoError(t, ResponseChunkData(c, dto.ResponsesStreamResponse{Type: "response.completed"}, completed))
+
+			stream := ssestream.NewStream[responses.ResponseStreamEventUnion](ssestream.NewDecoder(recorder.Result()), nil)
+			defer stream.Close()
+			var events []responses.ResponseStreamEventUnion
+			for stream.Next() {
+				events = append(events, stream.Current())
+			}
+			require.NoError(t, stream.Err())
+			require.Len(t, events, 4)
+			assert.Equal(t, "response.created", events[0].Type)
+			assert.Equal(t, "resp_1", events[0].Response.ID)
+			assert.Equal(t, "response.output_text.delta", events[1].Type)
+			assert.Equal(t, "hel", events[1].AsResponseOutputTextDelta().Delta)
+			assert.Equal(t, "response.output_text.delta", events[2].Type)
+			assert.Equal(t, "lo", events[2].AsResponseOutputTextDelta().Delta)
+			assert.Equal(t, "response.completed", events[3].Type)
+			assert.Equal(t, "resp_1", events[3].Response.ID)
+			assert.Equal(t, responses.ResponseStatusCompleted, events[3].Response.Status)
+		})
+	}
+}
+
 // ---------- Basic correctness ----------
 
 func TestStreamScannerHandler_NilInputs(t *testing.T) {
@@ -550,6 +605,46 @@ func TestStreamScannerHandler_ClientCancelAbortsUpstreamAndReturns(t *testing.T)
 }
 
 // ---------- Ping tests ----------
+
+func TestStreamKeepAliveOnlyBetweenIdleEvents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		// The virtual clock also covers requests longer than two hours.
+		const interval = time.Hour
+		stop := StartStreamKeepAlive(c, interval)
+		defer stop()
+		synctest.Wait()
+
+		time.Sleep(interval / 2)
+		require.NoError(t, StringData(c, "one"))
+		time.Sleep(3 * interval / 4)
+		_, err := c.Writer.WriteString("event: two\r\n")
+		require.NoError(t, err)
+		time.Sleep(2 * interval)
+		synctest.Wait()
+		assert.Equal(t, len("data: one\n\nevent: two\r\n"), c.Writer.Size())
+
+		_, err = c.Writer.Write([]byte("data: two\r\n"))
+		require.NoError(t, err)
+		_, err = c.Writer.WriteString("\r\n")
+		require.NoError(t, err)
+		// A nested attempt cannot restart or stop the outer timer.
+		time.Sleep(interval / 2)
+		stopAttempt := StartStreamKeepAlive(c, interval)
+		stopAttempt()
+		time.Sleep(interval / 2)
+		synctest.Wait()
+		const events = "data: one\n\nevent: two\r\ndata: two\r\n\r\n"
+		assert.Equal(t, len(events+": PING\n\n"), c.Writer.Size())
+		time.Sleep(interval)
+		synctest.Wait()
+		stop()
+		time.Sleep(2 * interval)
+		assert.Equal(t, events+": PING\n\n: PING\n\n", recorder.Body.String())
+	})
+}
 
 func TestStreamScannerHandler_PingSentDuringSlowUpstream(t *testing.T) {
 	setting := operation_setting.GetGeneralSetting()

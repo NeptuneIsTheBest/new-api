@@ -106,6 +106,12 @@ func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			return newConvertRequestFailedError(c, info, err)
 		}
 		relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
+		// Only now do we know whether this attempt converted the Gemini stream.
+		// Keep one idle timer across the upstream headers and response body.
+		if interval := helper.SSEPingInterval(c, info); info.IsStream && interval > 0 {
+			stopKeepAlive := helper.StartStreamKeepAlive(c, interval)
+			defer stopKeepAlive()
+		}
 		jsonData, err := common.Marshal(convertedRequest)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())

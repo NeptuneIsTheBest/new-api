@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
+	"github.com/QuantumNous/new-api/pkg/wsmanager"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
@@ -142,6 +143,8 @@ type RelayInfo struct {
 	DisablePing        bool // 是否禁止向下游发送自定义 Ping
 	ClientWs           *websocket.Conn
 	TargetWs           *websocket.Conn
+	ClientPing         *wsmanager.KeepAlive
+	TargetPing         *wsmanager.KeepAlive
 	InputAudioFormat   string
 	OutputAudioFormat  string
 	RealtimeTools      []dto.RealTimeTool
@@ -225,6 +228,10 @@ type RelayInfo struct {
 	// ImageQuotaBeforeGroup is the frozen legacy estimate before request ratios.
 	ImageRequestCount     int
 	ImageQuotaBeforeGroup float64
+
+	// ImageEditContentType carries the boundary of this attempt's rebuilt form.
+	// A passthrough attempt uses the original client header and body together.
+	ImageEditContentType string
 
 	Request dto.Request
 
@@ -317,6 +324,7 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	// Per-attempt only. Do not clear StreamStatus, conversion diagnostics,
 	// LastError, or billing accumulators — those are request-scoped.
 	info.SendResponseCount = 0
+	info.ImageEditContentType = ""
 	info.ClaudeToChatStreamState = nil
 	info.ChatToGeminiStreamState = nil
 	info.RequestPluginHeaders = nil
@@ -1241,7 +1249,7 @@ func SetJSONMember(doc *ojson.Doc, parent, key string, value any) error {
 // service_tier: 服务层级字段，可能导致额外计费（OpenAI、Claude、Responses API 支持）
 // inference_geo: Claude 数据驻留推理区域字段（仅 Claude 支持，默认过滤）
 // speed: Claude 推理速度模式字段（仅 Claude 支持，默认过滤）
-// store: 数据存储授权字段，涉及用户隐私（仅 OpenAI、Responses API 支持，默认允许透传，禁用后可能导致 Codex 无法使用）
+// store: 默认允许透传，开启 disable_store 后仅保留布尔值 false，避免上游在字段缺省时默认存储响应
 // safety_identifier: 安全标识符，用于向 OpenAI 报告违规用户（仅 OpenAI 支持，涉及用户隐私）
 // stream_options.include_obfuscation: 响应流混淆控制字段（仅 OpenAI Responses API 支持）
 func RemoveDisabledFields(jsonData []byte, channelOtherSettings dto.ChannelOtherSettings, channelPassThroughEnabled bool) ([]byte, error) {
@@ -1275,7 +1283,7 @@ func RemoveDisabledFields(jsonData []byte, channelOtherSettings dto.ChannelOther
 		case "speed":
 			remove = !channelOtherSettings.AllowSpeed
 		case "store":
-			remove = channelOtherSettings.DisableStore
+			remove = channelOtherSettings.DisableStore && value.Type != gjson.False
 		case "safety_identifier":
 			remove = !channelOtherSettings.AllowSafetyIdentifier
 		case "stream_options":

@@ -3180,10 +3180,12 @@ export function ChannelMutateDrawer({
                   <FormItem className='flex items-center justify-between gap-3 px-4 py-3'>
                     <div className='space-y-0.5'>
                       <FormLabel className='text-sm'>
-                        {t('Disable store passthrough')}
+                        {t('Restrict store passthrough')}
                       </FormLabel>
                       <FormDescription>
-                        {t('When enabled, the store field will be blocked')}
+                        {t(
+                          'Only forward the boolean value false for store. If store is omitted or filtered out, the upstream default applies.'
+                        )}
                       </FormDescription>
                     </div>
                     <FormControl>
