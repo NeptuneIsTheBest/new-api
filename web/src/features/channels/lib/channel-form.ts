@@ -273,6 +273,7 @@ export const channelFormSchema = z
     tls_insecure_skip_verify: z.boolean().optional(),
     websocket_compression_enabled: z.boolean().optional(),
     responses_zstd_compression_enabled: z.boolean().optional(),
+    no_charge_empty_failure: z.boolean().optional(),
     pass_through_body_enabled: z.boolean().optional(),
     responses_websocket_enabled: z.boolean().optional(),
     system_prompt: z.string().optional(),
@@ -481,6 +482,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   tls_insecure_skip_verify: false,
   websocket_compression_enabled: false,
   responses_zstd_compression_enabled: false,
+  no_charge_empty_failure: false,
   pass_through_body_enabled: false,
   responses_websocket_enabled: false,
   system_prompt: '',
@@ -535,6 +537,7 @@ export function transformChannelToFormDefaults(
     tls_insecure_skip_verify: false,
     websocket_compression_enabled: false,
     responses_zstd_compression_enabled: false,
+    no_charge_empty_failure: false,
     pass_through_body_enabled: false,
     responses_websocket_enabled: false,
     system_prompt: '',
@@ -566,6 +569,7 @@ export function transformChannelToFormDefaults(
           parsed.websocket_compression_enabled === true,
         responses_zstd_compression_enabled:
           parsed.responses_zstd_compression_enabled === true,
+        no_charge_empty_failure: parsed.no_charge_empty_failure === true,
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
         responses_websocket_enabled:
           parsed.responses_websocket_enabled === true,
@@ -755,6 +759,9 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
   }
   if (formData.responses_zstd_compression_enabled === true) {
     settingObj.responses_zstd_compression_enabled = true
+  }
+  if (formData.no_charge_empty_failure === true) {
+    settingObj.no_charge_empty_failure = true
   }
 
   return JSON.stringify(settingObj)

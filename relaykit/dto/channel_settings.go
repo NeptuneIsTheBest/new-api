@@ -42,6 +42,10 @@ type ChannelSettings struct {
 	// ResponsesZstdCompressionEnabled compresses outgoing Responses HTTP request
 	// bodies, including streaming and non-streaming requests. Disabled when unset.
 	ResponsesZstdCompressionEnabled bool `json:"responses_zstd_compression_enabled,omitempty"`
+	// NoChargeEmptyFailure refunds a stream the upstream ends without sending
+	// a single event, for upstreams that do not bill such failures. Off keeps
+	// charging the estimate.
+	NoChargeEmptyFailure bool `json:"no_charge_empty_failure,omitempty"`
 	// RequestPlugins lists the request plugin instances the channel binds,
 	// by instance id, in run order.
 	RequestPlugins []string `json:"request_plugins,omitempty"`

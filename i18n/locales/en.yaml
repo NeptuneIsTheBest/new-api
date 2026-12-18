@@ -45,6 +45,7 @@ relay.request_rejected: "Request rejected by policy"
 relay.request_plugin_failed: "A request plugin failed"
 relay.response_rejected: "Response stopped by policy"
 relay.codex_models_unavailable: "The Codex model catalog is temporarily unavailable. Please try again later."
+relay.upstream_no_output: "The upstream ended the response without returning anything"
 
 # Emails and the name of the token created at registration
 user.default_token_name: "{{.Username}}'s initial token"

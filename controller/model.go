@@ -231,7 +231,15 @@ func getModelListGroups(c *gin.Context) (modelListGroups, error) {
 	}, nil
 }
 
-func ListModels(c *gin.Context, modelType int) {
+// modelListPolicy applies the same token and pricing visibility rules to
+// the host model lists and to plugin-native model discovery.
+type modelListPolicy struct {
+	acceptUnsetPrice bool
+	limited          bool
+	models           map[string]bool
+}
+
+func requestModelListPolicy(c *gin.Context) modelListPolicy {
 	acceptUnsetRatioModel := operation_setting.SelfUseModeEnabled
 	if !acceptUnsetRatioModel {
 		userId := c.GetInt("id")
@@ -243,6 +251,23 @@ func ListModels(c *gin.Context, modelType int) {
 		}
 	}
 
+	limits, _ := common.GetContextKeyType[map[string]bool](c, constant.ContextKeyTokenModelLimit)
+	return modelListPolicy{
+		acceptUnsetPrice: acceptUnsetRatioModel,
+		limited:          common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled),
+		models:           limits,
+	}
+}
+
+func (p modelListPolicy) allows(name string) bool {
+	if p.limited && !p.models[name] && !p.models[ratio_setting.RoutingMatchModelName(name)] {
+		return false
+	}
+	return p.acceptUnsetPrice || helper.HasModelBillingConfig(name)
+}
+
+func ListModels(c *gin.Context, modelType int) {
+	policy := requestModelListPolicy(c)
 	groups, err := getModelListGroups(c)
 	if err != nil {
 		if modelType == constant.ChannelTypeCodex {
@@ -258,17 +283,9 @@ func ListModels(c *gin.Context, modelType int) {
 		return
 	}
 	ownerGroups := groups.ownerGroups
-	modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
-	tokenModelLimit, _ := common.GetContextKeyType[map[string]bool](c, constant.ContextKeyTokenModelLimit)
-	visible := func(modelName string) bool {
-		if modelLimitEnable && !tokenModelLimit[modelName] && !tokenModelLimit[ratio_setting.RoutingMatchModelName(modelName)] {
-			return false
-		}
-		return acceptUnsetRatioModel || helper.HasModelBillingConfig(modelName)
-	}
 	if modelType == constant.ChannelTypeCodex {
 		c.Header("Cache-Control", "private, no-store")
-		catalog, err := service.CodexModelCatalog(c.Request.Context(), c.Query("client_version"), ownerGroups, visible)
+		catalog, err := service.CodexModelCatalog(c.Request.Context(), c.Query("client_version"), ownerGroups, policy.allows)
 		if err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": types.OpenAIError{
 				Message: i18n.T(c, i18n.MsgCodexModelsUnavailable), Type: "server_error", Code: "codex_models_unavailable",
@@ -281,9 +298,10 @@ func ListModels(c *gin.Context, modelType int) {
 	models := service.GetGroupsEnabledModels(ownerGroups)
 	userModelNames := make([]string, 0, len(models))
 	for _, modelName := range models {
-		if visible(modelName) {
-			userModelNames = append(userModelNames, modelName)
+		if !policy.allows(modelName) {
+			continue
 		}
+		userModelNames = append(userModelNames, modelName)
 	}
 
 	ownerByModel := map[string]string{}

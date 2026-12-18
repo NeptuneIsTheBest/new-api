@@ -187,10 +187,7 @@ func GetLogByKey(c *gin.Context) {
 	}
 	logs, err := model.GetLogByTokenId(tokenId)
 	if err != nil {
-		c.JSON(200, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+		common.ApiError(c, err)
 		return
 	}
 	c.JSON(200, gin.H{
@@ -215,6 +212,11 @@ func GetLogsStat(c *gin.Context) {
 }
 
 func GetLogsSelfStat(c *gin.Context) {
+	userID := c.GetInt("id")
+	if userID <= 0 {
+		common.ApiErrorT(c, "Invalid user ID")
+		return
+	}
 	filter := logFilterFromQuery(c, false)
 	if c.GetInt("role") < common.RoleAdminUser {
 		var err error
@@ -223,15 +225,10 @@ func GetLogsSelfStat(c *gin.Context) {
 			return
 		}
 	}
-	stat, err := model.SumUsedQuota(c.Request.Context(), c.GetInt("id"), filter)
+	stat, err := model.SumUsedQuota(c.Request.Context(), userID, filter)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	c.JSON(200, gin.H{
-		"success": true,
-		"message": "",
-		"data":    stat,
-	})
-	return
+	common.ApiSuccess(c, stat)
 }

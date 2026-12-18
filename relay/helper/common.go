@@ -7,7 +7,9 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 
@@ -93,14 +95,8 @@ func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
 	return nil
 }
 
-func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) {
-	if requestContextDone(c) {
-		return
-	}
-
-	c.Render(-1, common.CustomEvent{Data: "event: " + resp.Type + "\n"})
-	c.Render(-1, common.CustomEvent{Data: "data: " + data})
-	_ = FlushWriter(c)
+func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) error {
+	return writeStreamEvent(c, resp.Type, data)
 }
 
 var responseDataLineBreaks = strings.NewReplacer(
@@ -110,13 +106,17 @@ var responseDataLineBreaks = strings.NewReplacer(
 )
 
 func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data string) error {
+	return writeStreamEvent(c, resp.Type, data)
+}
+
+func writeStreamEvent(c *gin.Context, eventType, data string) error {
 	if requestContextDone(c) {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
 	writer := c.Writer
 	common.CustomEvent{}.WriteContentType(writer)
-	eventType := strings.ReplaceAll(resp.Type, "\r", `\r`)
+	eventType = strings.ReplaceAll(eventType, "\r", `\r`)
 	if _, err := writer.WriteString("event: " + eventType + "\ndata: "); err != nil {
 		return err
 	}
@@ -176,6 +176,30 @@ func ObjectData(c *gin.Context, object any) error {
 
 func Done(c *gin.Context) {
 	_ = StringData(c, "[DONE]")
+}
+
+// StreamErrorData ends a stream whose response has already started with an
+// error event in the client's protocol, and records the failure on the
+// response stream status.
+func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
+	status, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+	// An adaptor can return an error for a refund after it has already sent
+	// a Responses or image failure. Do not append another error or [DONE].
+	if (format == types.RelayFormatOpenAIResponses || format == types.RelayFormatOpenAIImage) && status.ResponseFailed() {
+		return
+	}
+	if status == nil {
+		status = relaycommon.NewStreamStatus()
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, status)
+	}
+	status.MarkFailed(string(apiError.GetErrorCode()), string(apiError.GetErrorType()), apiError.StatusCode)
+	upstreamURLs := common.UpstreamAddresses(c)
+	if format == types.RelayFormatClaude {
+		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})
+		return
+	}
+	_ = ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})
+	Done(c)
 }
 
 func WssString(c *gin.Context, ws *websocket.Conn, str string) error {

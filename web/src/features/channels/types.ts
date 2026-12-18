@@ -126,6 +126,7 @@ export interface ChannelSettings {
   tls_insecure_skip_verify?: boolean
   websocket_compression_enabled?: boolean
   responses_zstd_compression_enabled?: boolean
+  no_charge_empty_failure?: boolean
 }
 
 export interface ChannelOtherSettings {

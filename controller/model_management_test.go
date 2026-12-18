@@ -1821,14 +1821,16 @@ func TestPricingDefaultsMigrationDatabaseMatrix(t *testing.T) {
 				assert.Equal(t, []model.Option{row}, after)
 				require.NoError(t, db.Model(&row).Update("value", `{"web_search":0}`).Error)
 				require.NoError(t, db.Find(&after).Error)
+				commitErr := errors.New("migration commit failure")
 				require.NoError(t, db.Callback().Update().Before("gorm:update").Register("fail_pricing_migration_commit", func(tx *gorm.DB) {
 					if tx.Statement.Table == "options" {
-						tx.AddError(errors.New("migration commit failure"))
+						tx.AddError(commitErr)
 					}
 				}))
 				err := model.InitializePricingDefaults()
 				require.NoError(t, db.Callback().Update().Remove("fail_pricing_migration_commit"))
-				require.ErrorContains(t, err, "migration commit failure")
+				require.ErrorIs(t, err, commitErr)
+				assert.NotContains(t, err.Error(), commitErr.Error())
 				var rolledBack []model.Option
 				require.NoError(t, db.Find(&rolledBack).Error)
 				assert.ElementsMatch(t, after, rolledBack)
